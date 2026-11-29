@@ -18,13 +18,20 @@ import (
 const (
 	minSecretLen         = 8
 	maxSecretDecodeDepth = 4
-	maxURLUnescapeRounds = 3
+	// Decoding runs to a fixed point. A string still changing after this many rounds is
+	// treated as carrying a secret (fail closed) instead of being inspected further.
+	maxURLUnescapeRounds = 16
 )
 
 // Patterns are derived once at observation time and never included in decisions.
 type secretSet struct {
 	patterns    map[string]struct{}
 	hexPatterns map[string]struct{}
+	// encPatterns holds the base64 substrings of patterns. Unlike patterns they are also
+	// matched after whitespace, colons and commas are stripped from the text.
+	encPatterns map[string]struct{}
+	// chunkPatterns are the normalized forms (see normalizeChunk) used by chunk detection.
+	chunkPatterns map[string]struct{}
 }
 
 func (w *secretSet) empty() bool {
@@ -81,18 +88,47 @@ func (w *secretSet) observeString(s string, depth int) {
 				w.addSecret(stripMatchingQuotes(rhs))
 			}
 		}
+		// Secrets are often embedded as key:value, KEY="value";, scheme://user:value@host
+		// or inside quoted/escaped JSON, so every token between delimiters is watched too.
+		for _, tok := range strings.FieldsFunc(line, isSecretDelimiter) {
+			w.addSecret(tok)
+		}
 	}
 
 	if depth < maxSecretDecodeDepth {
-		trimmed := strings.TrimSpace(s)
-		if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"') &&
-			utf8.ValidString(trimmed) && json.Valid([]byte(trimmed)) {
-			var nested any
-			dec := json.NewDecoder(strings.NewReader(trimmed))
-			dec.UseNumber()
-			if dec.Decode(&nested) == nil {
-				w.observeDepth(nested, depth+1)
-			}
+		w.observeEmbeddedJSON(s, depth)
+	}
+}
+
+func isSecretDelimiter(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune(`:=,;'"()[]{}<>@#\&`, r)
+}
+
+const maxEmbeddedJSONAttempts = 32
+
+// observeEmbeddedJSON decodes a JSON value starting at any '{' or '[' of s (and a whole
+// quoted string), so JSON wrapped in prefixed or suffixed text is still inspected.
+func (w *secretSet) observeEmbeddedJSON(s string, depth int) {
+	if trimmed := strings.TrimSpace(s); len(trimmed) >= 2 && trimmed[0] == '"' &&
+		utf8.ValidString(trimmed) && json.Valid([]byte(trimmed)) {
+		var nested any
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		if dec.Decode(&nested) == nil {
+			w.observeDepth(nested, depth+1)
+		}
+	}
+	attempts := 0
+	for i := 0; i < len(s) && attempts < maxEmbeddedJSONAttempts; i++ {
+		if s[i] != '{' && s[i] != '[' {
+			continue
+		}
+		attempts++
+		dec := json.NewDecoder(strings.NewReader(s[i:]))
+		dec.UseNumber()
+		var nested any
+		if dec.Decode(&nested) == nil {
+			w.observeDepth(nested, depth+1)
 		}
 	}
 }
@@ -123,6 +159,8 @@ func (w *secretSet) addSecret(s string) {
 	}
 	w.hexPatterns[hexKey] = struct{}{}
 	w.patterns[s] = struct{}{}
+	w.addChunk(s)
+	w.addChunk(hexKey)
 
 	// Add the invariant base64 substring for all 3 byte alignments (offset 0, 1, 2)
 	// across both standard and URL-safe alphabets. Slicing to complete 6-bit groups
@@ -135,6 +173,11 @@ func (w *secretSet) addSecret(s string) {
 		for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
 			encoded := enc.EncodeToString(buf)
 			w.patterns[encoded[start:end]] = struct{}{}
+			if w.encPatterns == nil {
+				w.encPatterns = make(map[string]struct{})
+			}
+			w.encPatterns[encoded[start:end]] = struct{}{}
+			w.addChunk(encoded[start:end])
 		}
 	}
 }
@@ -142,15 +185,59 @@ func (w *secretSet) addSecret(s string) {
 var percentEscape = regexp.MustCompile(`%[0-9A-Fa-f]{2}`)
 
 func unescape(s string) string {
-	if decoded, err := url.PathUnescape(s); err == nil {
-		return decoded
+	if strings.Contains(s, "%") {
+		if decoded, err := url.PathUnescape(s); err == nil {
+			s = decoded
+		} else {
+			// Arguments can contain free text. An unrelated literal '%' must not
+			// prevent valid escapes elsewhere in the same string from being inspected.
+			s = percentEscape.ReplaceAllStringFunc(s, func(escape string) string {
+				decoded, _ := url.PathUnescape(escape)
+				return decoded
+			})
+		}
 	}
-	// Arguments can contain free text. An unrelated literal '%' must not
-	// prevent valid escapes elsewhere in the same string from being inspected.
-	return percentEscape.ReplaceAllStringFunc(s, func(escape string) string {
-		decoded, _ := url.PathUnescape(escape)
-		return decoded
-	})
+	return s
+}
+
+// unescapeBackslash removes the escapes that JSON-in-text and shell quoting add around
+// otherwise ordinary characters: \/ \" \' and \\.
+func unescapeBackslash(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '/' || s[i+1] == '"' || s[i+1] == '\'' || s[i+1] == '\\') {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// stripEncodingDelimiters drops whitespace, colons, commas and semicolons, and 0x/\x prefixes,
+// so hex or base64 text split by delimiters ("73:65:63", wrapped base64) still matches.
+func stripEncodingDelimiters(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == ':' || c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			continue
+		case (c == '0' || c == '\\') && i+1 < len(s) && (s[i+1] == 'x' || s[i+1] == 'X') && (c == '\\' || i == 0 || !isHexDigit(s[i-1])):
+			i++
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 func unescapeJSONUnicode(s string) string {
@@ -206,6 +293,30 @@ func (w *secretSet) matchText(s string) bool {
 	return false
 }
 
+// matchEncoded matches hex and base64 forms of a secret that were split by delimiters
+// (colon-separated hex, 0x-prefixed bytes, line-wrapped base64).
+func (w *secretSet) matchEncoded(s string) bool {
+	if len(w.hexPatterns) == 0 && len(w.encPatterns) == 0 {
+		return false
+	}
+	stripped := stripEncodingDelimiters(s)
+	if stripped == s {
+		return false
+	}
+	lower := strings.Map(lowerASCII, stripped)
+	for hp := range w.hexPatterns {
+		if strings.Contains(lower, hp) {
+			return true
+		}
+	}
+	for ep := range w.encPatterns {
+		if strings.Contains(stripped, ep) {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *secretSet) containsSecret(s string) bool {
 	if w.empty() {
 		return false
@@ -218,47 +329,42 @@ func (w *secretSet) containsSecretDepth(s string, depth int) bool {
 		return true
 	}
 	curPath, curQuery := s, s
-	for round := 0; round < maxURLUnescapeRounds; round++ {
+	for round := 0; round <= maxURLUnescapeRounds; round++ {
 		changed := false
-		if strings.Contains(curPath, "%") {
-			nextPath := unescape(curPath)
-			if nextPath != curPath {
-				curPath = nextPath
+		// Percent-decoding and backslash-unescaping are separate steps so that the
+		// intermediate text (e.g. %5C%22 decoding to \") is inspected too.
+		for _, step := range []func(string) string{unescape, unescapeBackslash} {
+			if next := step(curPath); next != curPath {
+				curPath = next
 				changed = true
 				if w.checkStringVariant(curPath, depth) {
 					return true
 				}
-				if strings.Contains(curPath, "+") {
-					if w.checkStringVariant(strings.ReplaceAll(curPath, "+", " "), depth) {
-						return true
-					}
+				if strings.Contains(curPath, "+") && w.checkStringVariant(strings.ReplaceAll(curPath, "+", " "), depth) {
+					return true
 				}
 			}
-		}
-		if strings.ContainsAny(curQuery, "%+") {
-			nextQuery := unescape(strings.ReplaceAll(curQuery, "+", " "))
-			if nextQuery != curQuery {
-				curQuery = nextQuery
+			if next := step(strings.ReplaceAll(curQuery, "+", " ")); next != curQuery {
+				curQuery = next
 				changed = true
 				if curQuery != curPath && w.checkStringVariant(curQuery, depth) {
 					return true
 				}
-				if strings.Contains(curQuery, "+") {
-					if w.checkStringVariant(strings.ReplaceAll(curQuery, "+", " "), depth) {
-						return true
-					}
+				if strings.Contains(curQuery, "+") && w.checkStringVariant(strings.ReplaceAll(curQuery, "+", " "), depth) {
+					return true
 				}
 			}
 		}
 		if !changed {
-			break
+			return false
 		}
 	}
-	return false
+	// Still decoding after the round limit: it cannot be cleared, so fail closed.
+	return true
 }
 
 func (w *secretSet) checkStringVariant(s string, depth int) bool {
-	if w.matchText(s) {
+	if w.matchText(s) || w.matchEncoded(s) {
 		return true
 	}
 	if depth >= maxSecretDecodeDepth {
@@ -319,7 +425,9 @@ func (w *secretSet) checkWireConcats(wireKeys, wireVals, wireAll []string, depth
 	return false
 }
 
-func (w *secretSet) inArgs(args map[string]any, raw json.RawMessage) bool {
+// inArgs reports whether the call's arguments carry a watched secret. fields are the
+// call's normalized strings (callFields) and buffered the session's recent egress data.
+func (w *secretSet) inArgs(args map[string]any, raw json.RawMessage, fields, buffered []string) bool {
 	if w.empty() {
 		return false
 	}
@@ -337,7 +445,10 @@ func (w *secretSet) inArgs(args map[string]any, raw json.RawMessage) bool {
 			return true
 		}
 	}
-	return false
+	all := make([]string, 0, len(fields)+len(buffered))
+	all = append(all, fields...)
+	all = append(all, buffered...)
+	return w.chunked(all)
 }
 
 func (w *secretSet) inValue(v any, depth int) bool {

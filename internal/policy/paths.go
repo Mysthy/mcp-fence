@@ -10,27 +10,37 @@ import (
 	"strings"
 )
 
+// looksLikePath is the heuristic applied to strings under keys that fieldKind does not
+// recognise. It errs towards "path": a false positive only subjects an unrelated
+// argument to the fs_roots check, a false negative lets a path escape that check.
 func looksLikePath(s string) bool {
-	if filepath.IsAbs(s) || s == ".." || strings.HasPrefix(s, "../") ||
-		strings.HasPrefix(s, "./") || strings.HasPrefix(s, `..\`) || strings.HasPrefix(s, `.\`) {
+	if s == "" {
+		return false
+	}
+	if filepath.IsAbs(s) || s == "." || s == ".." {
 		return true
 	}
-	if strings.HasPrefix(s, `\`) {
-		// Exclude JSON \uXXXX escape sequences in non-path text fields.
-		if len(s) >= 6 && s[1] == 'u' && isHex4(s[2:6]) {
+	switch s[0] {
+	case '~':
+		return s == "~" || strings.ContainsAny(s, `/\`)
+	case '/':
+		return true
+	case '\\':
+		// A bare backslash-u escape sequence in free text is not a rooted path.
+		if len(s) >= 6 && s[1] == 'u' && isHex4(s[2:6]) && !strings.ContainsAny(s[6:], `/\`) {
 			return false
 		}
-		return !strings.ContainsAny(s, "\r\n")
-	}
-	if strings.HasPrefix(s, "//") || strings.HasPrefix(s, `/\`) || strings.HasPrefix(s, "/??/") || s == "/??" {
-		return !strings.ContainsAny(s, "\r\n")
+		return true
 	}
 	if len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
-		if len(s) >= 3 && (s[2] == '\\' || s[2] == '/') {
+		return true
+	}
+	for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if strings.TrimRight(seg, " ") == ".." {
 			return true
 		}
-		if !strings.ContainsAny(s, " \t\r\n") {
-			return true
+		if len(seg) > 1 && seg[0] == '.' {
+			return true // Dotfiles and dot-directories such as .env or .ssh/id_rsa.
 		}
 	}
 	return false
@@ -64,7 +74,10 @@ func isWindowsDriveRelative(s string) bool {
 // Windows device/NT paths (\\?\, \\.\, \??\, /??/), drive-rooted paths (\Windows),
 // and Windows drive-relative paths (C:a) before any filesystem I/O occurs.
 func isDeniedPathSyntax(raw string) bool {
-	if strings.HasPrefix(raw, `\`) ||
+	// A leading "~" is expanded to the home directory by many servers but is a plain
+	// relative name here, so the two interpretations disagree.
+	if strings.HasPrefix(raw, "~") ||
+		strings.HasPrefix(raw, `\`) ||
 		strings.HasPrefix(raw, "//") ||
 		strings.HasPrefix(raw, `/\`) ||
 		strings.HasPrefix(raw, "/??/") ||
@@ -158,15 +171,23 @@ func resolvePath(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if runtime.GOOS == "windows" && hasParent {
-		// Win32 callers may normalize dot components before following reparse points.
-		// Both interpretations must identify the same target.
+	if hasParent {
+		// Servers differ on whether ".." is applied lexically (filepath.Clean, Win32 path
+		// normalization) or after following links (the kernel). Both interpretations must
+		// identify the same target on every OS, otherwise the path is denied.
 		abs, err := filepath.Abs(path)
 		if err != nil {
 			return "", err
 		}
 		lexical, err := resolveExistingParent(abs)
-		if err != nil || !strings.EqualFold(lexical, resolved) {
+		if err != nil {
+			return "", fs.ErrInvalid
+		}
+		same := lexical == resolved
+		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+			same = strings.EqualFold(lexical, resolved)
+		}
+		if !same {
 			return "", fs.ErrInvalid
 		}
 	}

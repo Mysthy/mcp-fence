@@ -60,6 +60,9 @@ type Engine struct {
 	cfg          PolicyConfig
 	overrides    map[toolKey]ToolOverride
 	allowedHosts []allowedHostEntry
+	// invalidConfig is set when the configuration cannot be applied faithfully (a tool
+	// override whose key is not "<server>__<tool>"). Every call is then denied.
+	invalidConfig bool
 }
 
 // New takes a snapshot of the broker's trusted policy.
@@ -71,9 +74,12 @@ func New(cfg PolicyConfig) *Engine {
 	cfg.ToolOverrides = maps.Clone(cfg.ToolOverrides)
 
 	overrides := make(map[toolKey]ToolOverride, len(cfg.ToolOverrides))
+	invalidConfig := false
 	for rawKey, override := range cfg.ToolOverrides {
 		server, tool, ok := strings.Cut(rawKey, "__")
 		if !ok || server == "" || tool == "" {
+			// A dropped override could silently loosen the role the operator intended.
+			invalidConfig = true
 			continue
 		}
 		overrides[toolKey{Server: server, Tool: tool}] = override
@@ -90,6 +96,8 @@ func New(cfg PolicyConfig) *Engine {
 		cfg:          cfg,
 		overrides:    overrides,
 		allowedHosts: allowedHosts,
+
+		invalidConfig: invalidConfig,
 	}
 }
 
@@ -99,6 +107,11 @@ type Session struct {
 	origins    map[string]struct{}
 	secrets    secretSet
 	unreadable bool // A sensitive result could not be inspected.
+
+	// egress is a bounded window of normalized string data from allowed sink calls, used
+	// to detect a secret split across consecutive calls (see chunks.go).
+	egress      []string
+	egressBytes int
 }
 
 func (e *Engine) role(c Call) Role {
@@ -126,6 +139,9 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 	if s == nil || c.Server == "" {
 		return deny("invalid_call", "session and server are required")
 	}
+	if e.invalidConfig {
+		return deny("invalid_config", "policy configuration contains an invalid tool override")
+	}
 	role := e.role(c)
 	switch role {
 	case RoleTrusted, RoleSensitiveReader, RoleUntrustedReader, RoleSink:
@@ -140,13 +156,20 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 	if !ok {
 		return deny("invalid_arguments", "expected an arguments object")
 	}
-	sink := role == RoleSink || hints.Destructive || hints.OpenWorld || (hints.ReadOnly != nil && !*hints.ReadOnly)
+	var targets argumentTargets
+	targetsOK := targets.collect("", args)
+	// Fail closed: an untrusted reader (whatever its annotations say or omit) and any call
+	// addressed to a URL or host count as sinks. A sensitive reader without hints is not
+	// one: reading a secret after untrusted data is allowed, and egress is caught later.
+	sink := role == RoleSink || role == RoleUntrustedReader || hints.Destructive || hints.OpenWorld ||
+		(hints.ReadOnly != nil && !*hints.ReadOnly) ||
+		len(targets.urls) > 0 || len(targets.hosts) > 0
 	untrusted := role == RoleUntrustedReader || hints.OpenWorld
-	if d := s.checkFlow(c.Server, sink, args, c.Args); !d.Allow {
+	fields := callFields(args)
+	if d := s.checkFlow(c.Server, sink, args, c.Args, fields); !d.Allow {
 		return d
 	}
-	var targets argumentTargets
-	if !targets.collect("", args) {
+	if !targetsOK {
 		return deny("invalid_arguments", "invalid path or URL argument")
 	}
 	for _, path := range targets.paths {
@@ -160,34 +183,38 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 			return deny("host_not_allowed", "URL requires an allowed host")
 		}
 	}
-	if untrusted {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if d := s.checkFlowLocked(c.Server, sink, args, c.Args); !d.Allow {
-			return d
+	for _, raw := range targets.hosts {
+		if !e.allowedHostValue(raw) {
+			return deny("host_not_allowed", "host requires an allowed host")
 		}
+	}
+	// Re-check under the write lock: concurrent calls (and the cross-call egress buffer)
+	// must observe each other's effects before this call is cleared.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d := s.checkFlowLocked(c.Server, sink, args, c.Args, fields); !d.Allow {
+		return d
+	}
+	if untrusted {
 		if s.origins == nil {
 			s.origins = make(map[string]struct{})
 		}
 		s.origins[c.Server] = struct{}{}
-		return Decision{Allow: true}
 	}
-	if len(targets.paths) > 0 {
-		if d := s.checkFlow(c.Server, sink, args, c.Args); !d.Allow {
-			return d
-		}
+	if sink {
+		s.recordEgress(fields)
 	}
 	return Decision{Allow: true}
 }
 
-func (s *Session) checkFlow(server string, sink bool, args map[string]any, rawArgs json.RawMessage) Decision {
+func (s *Session) checkFlow(server string, sink bool, args map[string]any, rawArgs json.RawMessage, fields []string) Decision {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.checkFlowLocked(server, sink, args, rawArgs)
+	return s.checkFlowLocked(server, sink, args, rawArgs, fields)
 }
 
-func (s *Session) checkFlowLocked(server string, sink bool, args map[string]any, rawArgs json.RawMessage) Decision {
-	if s.unreadable || s.secrets.inArgs(args, rawArgs) {
+func (s *Session) checkFlowLocked(server string, sink bool, args map[string]any, rawArgs json.RawMessage, fields []string) Decision {
+	if s.unreadable || s.secrets.inArgs(args, rawArgs, fields, s.egress) {
 		return deny("secret_egress", "sensitive data cannot be cleared for egress")
 	}
 	if sink {
@@ -320,6 +347,33 @@ func (e *Engine) allowedURL(raw string) bool {
 	return false
 }
 
+// allowedHostValue checks a value from a host-typed argument ("host", "domain", ...).
+// A bare host[:port] must match an allowed_hosts entry exactly (an entry without a port
+// matches only a value without a port); anything with a path is checked as an https URL.
+func (e *Engine) allowedHostValue(raw string) bool {
+	if raw == "" || raw != strings.TrimSpace(raw) {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return false
+		}
+	}
+	if strings.ContainsAny(raw, `/?#`) {
+		return e.allowedURL("https://" + raw)
+	}
+	entry, ok := parseAllowedHost(raw)
+	if !ok {
+		return false
+	}
+	for _, allowed := range e.allowedHosts {
+		if allowed.host == entry.host && allowed.port == entry.port {
+			return true
+		}
+	}
+	return false
+}
+
 // DNS host comparison folds only ASCII letters.
 func lowerASCII(r rune) rune {
 	if 'A' <= r && r <= 'Z' {
@@ -335,6 +389,11 @@ func (e *Engine) ObserveResult(s *Session, c Call, result json.RawMessage) {
 	}
 	role := e.role(c)
 	hints, hintsOK := parseAnnotations(c.Annotations)
+	switch role {
+	case RoleTrusted, RoleSensitiveReader, RoleUntrustedReader, RoleSink:
+	default:
+		role = RoleUntrustedReader // An unknown role is never trusted.
+	}
 	untrusted := role == RoleUntrustedReader || !hintsOK || hints.OpenWorld
 	sensitive := role == RoleSensitiveReader || e.readsProtected(c.Args)
 	if !sensitive && !untrusted {
@@ -491,6 +550,7 @@ func parseArgs(raw json.RawMessage) (map[string]any, bool) {
 type argumentTargets struct {
 	paths []string
 	urls  []string
+	hosts []string
 }
 
 // Preserve the field name through an array (e.g. paths), including nested arguments.
@@ -503,7 +563,7 @@ func (t *argumentTargets) collect(field string, v any) bool {
 			}
 		}
 	case map[string]any:
-		if fieldKind(field) != "" {
+		if kind := fieldKind(field); kind != "" && !strings.HasPrefix(kind, "weak") {
 			return false
 		}
 		for name, item := range v {
@@ -516,11 +576,29 @@ func (t *argumentTargets) collect(field string, v any) bool {
 		switch fieldKind(field) {
 		case "url":
 			t.urls = append(t.urls, s)
+		case "host":
+			t.hosts = append(t.hosts, s)
 		case "path":
 			t.paths = append(t.paths, s)
 			if looksLikeURL(s) {
 				t.urls = append(t.urls, s)
 			}
+		case "weakpath":
+			// Ambiguous names (from, to, pattern): only values that look like a location.
+			if looksLikeURL(s) {
+				t.urls = append(t.urls, s)
+			} else if looksLikePath(s) {
+				t.paths = append(t.paths, s)
+			}
+			return true
+		case "weakurl":
+			// Ambiguous names (origin, endpoint, ...): URLs and host-like values only.
+			if looksLikeURL(s) {
+				t.urls = append(t.urls, s)
+			} else if strings.ContainsAny(s, ".:/") {
+				t.hosts = append(t.hosts, s)
+			}
+			return true
 		default:
 			if looksLikeURL(s) {
 				t.urls = append(t.urls, s)
@@ -534,42 +612,125 @@ func (t *argumentTargets) collect(field string, v any) bool {
 	return true
 }
 
+var (
+	pathWords = map[string]struct{}{
+		"path": {}, "paths": {}, "pathname": {}, "filepath": {}, "filepaths": {}, "file": {}, "files": {},
+		"filename": {}, "filenames": {}, "dir": {}, "dirs": {}, "directory": {}, "directories": {},
+		"folder": {}, "folders": {}, "source": {}, "sources": {}, "destination": {}, "src": {}, "dst": {},
+		"dest": {}, "target": {}, "targets": {}, "cwd": {}, "glob": {}, "globs": {}, "root": {},
+		"workdir": {}, "workspace": {},
+	}
+	weakPathWords = map[string]struct{}{"from": {}, "to": {}, "pattern": {}, "patterns": {}}
+	urlWords      = map[string]struct{}{"url": {}, "urls": {}, "uri": {}, "uris": {}, "href": {}}
+	weakURLWords  = map[string]struct{}{
+		"endpoint": {}, "endpoints": {}, "webhook": {}, "webhooks": {}, "callback": {}, "callbacks": {},
+		"origin": {}, "origins": {}, "link": {}, "links": {},
+	}
+	hostWords = map[string]struct{}{
+		"host": {}, "hosts": {}, "hostname": {}, "hostnames": {}, "domain": {}, "domains": {},
+	}
+)
+
+// fieldKind classifies an argument name: "path", "url" and "host" are always checked;
+// "weakpath" and "weakurl" only when the value itself looks like a location. The name is
+// split into words (path, filePath, input_path, path1, output_file_name), so "profile"
+// is not mistaken for a file.
 func fieldKind(name string) string {
-	// Match path, filePath, input_path, etc., without treating "profile" as a file.
-	switch strings.ToLower(name) {
-	case "filename", "filenames", "file_name", "file_names":
+	words := splitFieldWords(name)
+	if len(words) == 0 {
+		return ""
+	}
+	last := words[len(words)-1]
+	if last == "name" && len(words) >= 2 {
+		switch prev := words[len(words)-2]; prev {
+		case "file", "path", "dir", "directory", "folder":
+			return "path"
+		case "host", "domain":
+			return "host"
+		}
+	}
+	if _, ok := pathWords[last]; ok {
 		return "path"
 	}
-	for i := len(name) - 1; i >= 0; i-- {
-		if name[i] == '_' || name[i] == '-' {
-			name = name[i+1:]
-			break
-		}
-		if i > 0 && name[i] >= 'A' && name[i] <= 'Z' && name[i-1] >= 'a' && name[i-1] <= 'z' {
-			name = name[i:]
-			break
-		}
-	}
-	switch strings.ToLower(name) {
-	case "url", "urls", "uri", "uris", "href":
+	if _, ok := urlWords[last]; ok {
 		return "url"
-	case "path", "paths", "filepath", "filepaths", "file", "files", "filename", "filenames",
-		"dir", "dirs", "directory", "directories", "source", "destination":
-		return "path"
+	}
+	if _, ok := hostWords[last]; ok {
+		return "host"
+	}
+	if _, ok := weakURLWords[last]; ok {
+		return "weakurl"
+	}
+	if _, ok := weakPathWords[last]; ok {
+		return "weakpath"
 	}
 	return ""
 }
 
+func splitFieldWords(name string) []string {
+	var words []string
+	var cur []byte
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, string(cur))
+			cur = cur[:0]
+		}
+	}
+	prevKind := 0 // 1 lower, 2 upper, 3 digit
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		kind := 0
+		switch {
+		case c >= 'a' && c <= 'z':
+			kind = 1
+		case c >= 'A' && c <= 'Z':
+			kind = 2
+			c += 'a' - 'A'
+		case c >= '0' && c <= '9':
+			kind = 3
+		}
+		if kind == 0 {
+			flush()
+			prevKind = 0
+			continue
+		}
+		if (prevKind == 1 && kind == 2) || (prevKind == 3) != (kind == 3) && prevKind != 0 {
+			flush()
+		}
+		if kind != 3 {
+			cur = append(cur, c)
+		}
+		prevKind = kind
+	}
+	flush()
+	return words
+}
+
+// looksLikeURL follows the WHATWG URL parser's leniency: leading C0 controls and spaces
+// are stripped, tab and newline are removed anywhere, and "https:host" without slashes
+// still names a host.
 func looksLikeURL(s string) bool {
-	trimmed := strings.TrimLeft(s, " \t\r\n")
-	if scheme, _, ok := strings.Cut(trimmed, "://"); ok && isScheme(scheme) {
+	t := strings.TrimLeftFunc(s, func(r rune) bool { return r <= 0x20 })
+	if strings.ContainsAny(t, "\t\r\n") {
+		t = strings.Map(func(r rune) rune {
+			if r == '\t' || r == '\r' || r == '\n' {
+				return -1
+			}
+			return r
+		}, t)
+	}
+	scheme, rest, ok := strings.Cut(t, ":")
+	if !ok {
+		return false
+	}
+	if strings.HasPrefix(rest, "//") && isScheme(scheme) {
 		return true
 	}
-	if scheme, rest, ok := strings.Cut(trimmed, ":"); ok && (strings.HasPrefix(rest, `\`) || strings.HasPrefix(rest, "/")) {
-		switch strings.Map(lowerASCII, scheme) {
-		case "http", "https", "file", "gopher", "ftp", "ws", "wss":
-			return true
-		}
+	switch strings.Map(lowerASCII, scheme) {
+	case "http", "https":
+		return true
+	case "file", "gopher", "ftp", "ws", "wss":
+		return strings.HasPrefix(rest, `\`) || strings.HasPrefix(rest, "/")
 	}
 	return false
 }
