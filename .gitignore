@@ -1,0 +1,4 @@
+/bin/
+/graphify-out/
+*.exe
+recovered_*

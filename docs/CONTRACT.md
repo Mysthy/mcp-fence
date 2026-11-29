@@ -1,0 +1,54 @@
+# mcp-fence v1 contract (shared by all workers)
+
+Read docs/PLAN.md (section "Итоговый план") for the product. This file fixes package boundaries so packages can be built in parallel.
+
+## Global rules
+- Go 1.23, module `mcp-fence`. **Standard library only** (no third-party deps: no YAML, no JCS lib). Config is JSON.
+- Each package owns only its directory. Do not edit other packages; if you need something from another package, depend only on the API below (or define a tiny local interface).
+- Every exported function has table-driven tests in the same package (`_test.go`). Fuzz tests (`testing.F`) where noted.
+- Errors are values with stable sentinel vars (`var ErrX = errors.New(...)`), wrapped with `%w`.
+- Security posture: fail closed. Never log raw secret values; log SHA-256 hex fingerprints (first 16 hex chars).
+- Windows and Linux must both work (paths via `filepath`, no shell).
+
+## internal/jsonrpc
+- `type Message struct { JSONRPC string; ID json.RawMessage; Method string; Params json.RawMessage; Result json.RawMessage; Error *Error }` + `type Error struct { Code int; Message string; Data json.RawMessage }`. Helpers `IsRequest()`, `IsNotification()`, `IsResponse()`.
+- `type Limits struct { MaxBytes int; MaxDepth int }`, `DefaultLimits` = 1 MiB, depth 64.
+- `func Decode(line []byte, lim Limits) (*Message, error)`: rejects oversize, depth overflow, invalid UTF-8, NUL bytes, **duplicate object keys at any depth**, non-"2.0" version. Sentinels: `ErrTooLarge, ErrTooDeep, ErrInvalidUTF8, ErrNUL, ErrDuplicateKey, ErrBadVersion, ErrMalformed`.
+- `func Encode(m *Message) ([]byte, error)`: canonical re-serialization (no trailing newline).
+- `type Reader` (`NewReader(io.Reader, Limits)`, `Read() (*Message, error)`) for newline-delimited frames; `type Writer` (`NewWriter(io.Writer)`, `Write(*Message) error`, goroutine-safe).
+- `func NewErrorResponse(id json.RawMessage, code int, msg string) *Message`. Code for policy deny: `-32001`.
+- Fuzz: `FuzzDecode`.
+
+## internal/lockfile
+- `func Canonicalize(v []byte) ([]byte, error)`: RFC 8785 JCS (sorted keys by UTF-16 code units, ES6 number formatting, minimal escaping). Tests include RFC 8785 examples.
+- `type ServerEntry struct { Name string; EntrypointSHA256 string; DepsLockSHA256 string; ToolsSHA256 string; Tools map[string]string /* tool name -> sha256 of canonical tool JSON */ }`
+- `type Lock struct { Version int; Servers map[string]ServerEntry }`; `Load(path) (*Lock, error)`, `(*Lock) Save(path) error` (canonical JSON, 0600).
+- `func HashFile(path string) (string, error)`; `func HashTools(toolsListResult json.RawMessage) (total string, perTool map[string]string, err error)`.
+- `func Verify(want, got ServerEntry) []Drift` where `type Drift struct { Field, Tool, Want, Got string }`; `func FormatDiff([]Drift) string` (human-readable, stable order). Empty slice = ok.
+
+## internal/config
+- JSON file `servers.json`: `{ "servers": [ { "name", "command", "args", "env_allow": [], "role": "trusted|untrusted_reader|sink|sensitive_reader", "entrypoint", "deps_lock" } ], "policy": { "fs_roots": [], "allowed_hosts": [], "protected_paths": [], "env_allow": [] , "tool_overrides": { "<server>__<tool>": { "role": "..." } } } }`.
+- `type Config`, `Load(path) (*Config, error)`, `Validate() error` (unique names matching `^[a-z0-9_-]{1,32}$`, command required, known roles).
+- `func FilterEnv(environ []string, allow []string) []string`: keep only allowlisted names (case-insensitive on Windows), always keep `PATH, SYSTEMROOT, TEMP, TMP, HOME, USERPROFILE`; always drop `AWS_*`, `GITHUB_TOKEN`, `*_TOKEN`, `*_SECRET`, `*_KEY` unless explicitly allowlisted by exact name.
+
+## internal/policy
+- `type Role string` consts: `RoleTrusted, RoleUntrustedReader, RoleSensitiveReader, RoleSink`.
+- `type Call struct { Server, Tool string; Args json.RawMessage; Role Role; Annotations json.RawMessage }`; `type Decision struct { Allow bool; Rule, Reason string }`.
+- `type Engine` built by `New(cfg PolicyConfig)` where PolicyConfig mirrors config.policy (define it locally in policy; broker maps it).
+- **Config role always wins over Annotations**; annotations may only make a decision stricter.
+- `type Session` (goroutine-safe) tracks: taint origins (set of servers that returned untrusted data), secret watchset.
+- `func (e *Engine) CheckCall(s *Session, c Call) Decision`: path args must resolve (EvalSymlinks on existing parent) under fs_roots; URL args host must be in allowed_hosts; if session tainted by server X and call is to a sink on a different server -> deny `cross_server_taint`; if args contain any watched secret (literal, std/url base64, URL-encoded) -> deny `secret_egress`.
+- `func (e *Engine) ObserveResult(s *Session, c Call, result json.RawMessage)`: untrusted_reader taints session with origin; sensitive_reader or reads of protected_paths add string values (len>=8) to the watchset.
+- Secret detection lives in `internal/policy/secrets.go` with its own tests and a fuzz test.
+
+## internal/audit
+- `type Event struct { Time time.Time; RPCID string; Server, Tool, Method, Decision, Rule, Reason string; ArgsSHA string }`.
+- `type Logger` (`New(io.Writer)`), `Log(Event)` writes one JSON line; goroutine-safe.
+- `type Counters` with atomic `Processed, Allowed, Blocked, Skipped`; `Snapshot()`; `Summary() string`.
+- `func Fingerprint(b []byte) string` = first 16 hex of sha256.
+
+## internal/broker (wave 2)
+- Spawns children (`exec.Command`, no shell, env via config.FilterEnv), runs `initialize` + `notifications/initialized` with each, aggregates `tools/list` with `<server>__<tool>` prefixes, routes `tools/call`, applies lockfile verify on startup and on `notifications/tools/list_changed`, method allowlist: `initialize, notifications/initialized, ping, tools/list, tools/call, notifications/cancelled`; everything else -> error -32601 + audit Skipped.
+
+## cmd/mcp-fence (wave 2)
+- `mcp-fence serve --config servers.json --lock mcp.lock.json [--audit audit.jsonl]`, `mcp-fence pin --config ... --lock ...`, `mcp-fence diff --config ... --lock ...` (exit 1 on drift).
