@@ -71,7 +71,7 @@ Exact `Decision.Rule` values emitted by `internal/policy` (`internal/policy/poli
 | `cross_server_taint` | `internal/policy` | Call targets a sink (`role == sink` or tightening annotation) on server B after session observed an `untrusted_reader` on server A (`A != B`). |
 | `secret_egress` | `internal/policy` | Call arguments (or keys) contain a watched string (`len >= 8`) from a `sensitive_reader` or `protected_paths` read, in literal, Base64 (`Std`, `RawStd`, `URL`, `RawURL`), or URL-encoded form (or a sensitive result was unreadable). |
 | `path_outside_roots` | `internal/policy` | Path argument fails symlink/parent resolution or resolves outside `policy.fs_roots`. |
-| `host_not_allowed` | `internal/policy` | URL argument is malformed, contains `\`, or its host/authority is not in `policy.allowed_hosts`. |
+| `host_not_allowed` | `internal/policy` | URL argument is malformed, contains `\` or userinfo, or its host/authority is not in `policy.allowed_hosts`. |
 | `invalid_call` | `internal/policy` | Missing session or server name. |
 | `invalid_role` | `internal/policy` | Unknown configured role. |
 | `invalid_annotations` | `internal/policy` | Malformed tool annotations JSON. |
@@ -270,7 +270,7 @@ Broker and lockfile enforcement outside `internal/policy` (`docs/CONTRACT.md`):
 | *(none)* | `notifications/initialized` | `allow` | `""` | Accepted with no response. |
 | `2` | `tools/call` (`fakefetch__get`) | `deny` | `host_not_allowed` | Unlisted host denied with JSON-RPC error `-32001`. |
 | `3` | `tools/call` (`fakefetch__get`) | `deny` | `host_not_allowed` | Exact host/authority match rejects suffix spoofing (`-32001`). |
-| `4` | `tools/call` (`fakefetch__get`) | `deny` | `host_not_allowed` | `url.Parse` checks actual hostname `attacker.invalid`, ignoring userinfo (`-32001`). |
+| `4` | `tools/call` (`fakefetch__get`) | `deny` | `host_not_allowed` | `allowedURL` rejects any URL containing userinfo (`u.User != nil` / `@` in authority), and `attacker.invalid` is not allowlisted (`-32001`). |
 
 ---
 

@@ -1,3 +1,158 @@
 # mcp-fence
 
-Deterministic security broker for local stdio MCP servers: tool lockfile, cross-server taint, secret egress blocking. See docs/PLAN.md and docs/CONTRACT.md.
+`mcp-fence` is a deterministic, zero-dependency Go security broker that sits between an AI client (IDE or agent) and local stdio MCP servers, multiplexing one client connection across multiple child processes while enforcing cryptographic tool lockfiles, origin-scoped cross-server taint tracking, encoded secret-egress blocking, and environment isolation—without putting an LLM in the security loop.
+
+## Threat Model
+
+### What `mcp-fence` stops
+
+- **Tool rug-pull & shadowing:** Pins each server's `tools/list` payload (aggregate `tools_sha256` and per-tool `tools[<name>]` using RFC 8785 JCS canonicalization) alongside SHA-256 digests of `entrypoint` and `deps_lock` in `mcp.lock.json`. Verifies on startup (`lockfile/verify`) and re-verifies on `notifications/tools/list_changed`; drift is sticky for the session, omits the server's tools, and denies `tools/call` with `lockfile_drift` (`-32001`). Mandatory `<server>__<tool>` namespacing prevents one server from shadowing another's tool names (`unknown_tool`).
+- **Cross-server exfiltration:** Tracks session taint by origin server. Calling an `untrusted_reader` (or a tool advertising `openWorldHint: true`) taints the session with that server; subsequent calls to a `sink` (or a tool with `destructiveHint: true`, `openWorldHint: true`, or `readOnlyHint: false`) on a *different* server are denied with `cross_server_taint` (`-32001`), even to allowlisted hosts.
+- **Encoded secret egress:** Any string (`len >= 8`) returned by a `sensitive_reader` tool or a read matching `policy.protected_paths` (including individual lines, `KEY=VALUE` values, whitespace tokens, and nested JSON strings up to depth 4) enters the session watchset. Later calls whose arguments or keys contain a watched value—literal, Base64 (standard or URL-safe, padded or unpadded, across all 3 byte alignments), hex (case-insensitive), URL percent-encoded (up to 3 rounds), JSON `\uXXXX`-escaped, nested JSON, or split across fields—are denied with `secret_egress` (`-32001`). Unreadable sensitive responses also fail closed.
+- **Ambient env credential theft:** Child servers are spawned directly via `exec.Command` (no shell) with `config.FilterEnv`, keeping only `PATH`, `SYSTEMROOT`, `TEMP`, `TMP`, `HOME`, and `USERPROFILE` plus exact-match names in `policy.env_allow` or a server's `env_allow`. Ambient `AWS_*`, `GITHUB_TOKEN`, `*_TOKEN`, `*_SECRET`, and `*_KEY` variables are dropped by default.
+- **Path, host, and protocol abuse:** Path arguments resolve symlinks component-by-component before `..` (rejecting UNC, device, drive-relative, and 8.3 short-name bypasses) and must fall under `policy.fs_roots` (`path_outside_roots`). URL arguments must use `http`/`https` without userinfo or backslashes and match `policy.allowed_hosts` by exact normalized host and port (`host_not_allowed`). Strict JSON-RPC 2.0 framing rejects frames `> 1 MiB`, nesting depth `> 64`, invalid UTF-8/unpaired surrogates, NUL bytes, duplicate keys (`invalid_frame`), disallowed methods (`method_not_allowed`, `-32601`), and server-initiated requests (`server_request_blocked`).
+
+### What `mcp-fence` does NOT stop
+
+- **Raw-socket or out-of-band malware in a child server:** `mcp-fence` mediates JSON-RPC over stdio; a malicious child binary that opens its own outbound socket, spawns subprocesses, or reads files directly outside MCP bypasses a userspace proxy.
+- **Paraphrased exfiltration & short secrets:** `secret_egress` matches observed strings of at least 8 bytes and deterministic encodings/chunking, not semantic paraphrases, custom ciphers, steganography, or secrets shorter than 8 bytes. Conversely, deterministic fail-closed matching can produce conservative false positives (for example, benign strings `>= 8` bytes placed under `protected_paths`, or unrelated sink calls after taint—see Scenario 8 in [docs/SCENARIOS.md](docs/SCENARIOS.md)).
+- **Symlink TOCTOU:** Path checks run in userspace before the child process opens the target. A concurrent writer able to swap a directory component (or a non-existent parent created after `CheckCall`) for a symlink between validation and `open()` cannot be prevented purely in userspace; closing this race requires OS-level sandboxing.
+
+## How It Works
+
+```text
++---------------+   stdio JSON-RPC 2.0    +----------------------------------------+
+|  AI Client    | <=====================> |            mcp-fence broker            |
+| (IDE / Agent) |   (1 MiB / depth 64,    |                                        |
++---------------+    no duplicate keys)   |  [Method Allowlist]  [<srv>__<tool>]   |
+                                          |          |                 |           |
+       +--------------------+             |          v                 v           |
+       |   mcp.lock.json    | ----------> |  [Lockfile Verifier]  [Policy Engine]  |
+       | (RFC 8785 JCS +    |   startup & |   entrypoint, deps,   taint, secrets,  |
+       |  SHA-256 digests)  | list_changed|   tools_sha256        paths, hosts     |
+       +--------------------+             |          |                 |           |
+                                          |          +--------+--------+           |
+       +--------------------+             |                   |                    |
+       |    audit.jsonl     | <---------- |        [JSONL Audit + Counters]        |
+       | (args_sha only,    |             |                   |                    |
+       |  never raw secrets)|             |           [Env Allowlist]              |
+       +--------------------+             +----------+-----------------+-----------+
+                                                     | stdio (no shell)| stdio (no shell)
+                                                     v                 v
+                                            +----------------+  +--------------+
+                                            | Child Server A |  | Child B ...  |
+                                            +----------------+  +--------------+
+```
+
+- **Method allowlist:** Only `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, and `notifications/cancelled` are accepted from the client; all other methods return `-32601` and increment `skipped`.
+- **Single-session state:** Taint origins (`untrusted_reader`) and the secret watchset (`sensitive_reader` / `protected_paths`) span all configured child servers in the broker session.
+
+## Quickstart
+
+Requires Go 1.23+.
+
+```sh
+# 1. Build the broker binary (use mcp-fence.exe on Windows)
+go build -o mcp-fence ./cmd/mcp-fence
+
+# 2. Pin configured servers' entrypoints, dependency lockfiles, and canonical tools/list
+./mcp-fence pin --config servers.json --lock mcp.lock.json
+
+# 3. Check for drift before serving (exits 0 when clean, 1 on drift, 2 on error)
+./mcp-fence diff --config servers.json --lock mcp.lock.json
+
+# 4. Run the stdio broker (with optional JSONL audit log)
+./mcp-fence serve --config servers.json --lock mcp.lock.json --audit audit.jsonl
+```
+
+Sample `servers.json` (from [examples/servers.example.json](examples/servers.example.json)):
+
+```json
+{
+  "servers": [
+    {
+      "name": "filesystem",
+      "command": "node",
+      "args": ["./node_modules/@modelcontextprotocol/server-filesystem/dist/index.js", "./workspace"],
+      "env_allow": [],
+      "role": "sensitive_reader",
+      "entrypoint": "./node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
+      "deps_lock": "./package-lock.json"
+    },
+    {
+      "name": "fetch",
+      "command": "uv",
+      "args": ["run", "--frozen", "--project", "./servers/fetch", "mcp-server-fetch"],
+      "env_allow": [],
+      "role": "sink",
+      "entrypoint": "./servers/fetch/src/mcp_server_fetch/server.py",
+      "deps_lock": "./servers/fetch/uv.lock"
+    }
+  ],
+  "policy": {
+    "fs_roots": ["./workspace"],
+    "allowed_hosts": ["example.org"],
+    "protected_paths": ["./workspace/private"],
+    "env_allow": [],
+    "tool_overrides": {}
+  }
+}
+```
+
+For runnable offline walkthroughs of the rug-pull and cross-server exfiltration defenses using the built-in fake servers, see [docs/DEMO.md](docs/DEMO.md).
+
+## Example Audit Log Line
+
+Each line in `--audit audit.jsonl` is one JSON object (`internal/audit.Event`). Raw tool arguments and secrets are never logged—only `args_sha`, the first 16 lowercase hex characters of `SHA-256(arguments)` (sample timestamp and fingerprint below):
+
+```json
+{"time":"2026-11-30T12:00:00.123456Z","rpc_id":"3","server":"fakefetch","tool":"get","method":"tools/call","decision":"blocked","rule":"cross_server_taint","reason":"sink is on a different server from untrusted data","args_sha":"a3f1c8d04b92e710"}
+```
+
+On exit, `mcp-fence serve` prints atomic session counters to stderr:
+
+```text
+mcp-fence: processed=4 allowed=3 blocked=1 skipped=0
+```
+
+## Running Tests
+
+`go test ./...` skips `testdata/` by Go convention, so run both commands to cover the broker/internal packages and the offline fake servers (`fakefs`, `fakefetch`, `evil`):
+
+```sh
+go test ./...
+go test ./testdata/servers/...
+```
+
+Optional fuzz targets (`FuzzDecode` in `internal/jsonrpc`, `FuzzContainsSecret` in `internal/policy`):
+
+```sh
+go test -fuzz=FuzzDecode -fuzztime=10s ./internal/jsonrpc
+go test -fuzz=FuzzContainsSecret -fuzztime=10s ./internal/policy
+```
+
+## Design Decisions
+
+- **Standard library only:** `go.mod` declares Go 1.23 with zero external dependencies—including custom RFC 8785 JCS canonicalization, strict JSON-RPC framing, and strict JSON config loading—minimizing supply-chain risk in the enforcement boundary.
+- **Deterministic, not LLM-based:** Lockfile verification, taint propagation, secret encoding detection, and path/host checks are repeatable pure-Go logic with predictable latency, zero API cost, and no prompt-injection surface.
+- **Config beats `ToolAnnotations`:** Configured server `role` (`trusted`, `untrusted_reader`, `sensitive_reader`, `sink`) and `policy.tool_overrides` are authoritative; server-supplied `ToolAnnotations` can only tighten a decision, never weaken it.
+- **Fail closed:** Missing or drifted lockfiles stay blocked for the session; unreadable sensitive responses block subsequent egress; malformed/duplicate-key frames, non-allowlisted methods, and server-initiated requests are denied; child environments never fall back to the parent process.
+
+## How It Compares
+
+- **vs. install-time scanners:** Static scanners inspect manifests once before launch; `mcp-fence` verifies tool/file digests at startup *and* mid-session on `notifications/tools/list_changed`, while enforcing runtime dataflow rules on every `tools/call`.
+- **vs. LLM security gateways:** Prompt/classifier gateways add inference latency and remain vulnerable to adversarial phrasing; `mcp-fence` enforces deterministic cryptographic pins, origin-scoped taint, and exact/encoded secret checks directly on JSON-RPC frames.
+- **vs. single-server stdio wrappers:** Per-server proxies are blind to cross-server flows where untrusted content read from server A drives a sink call on server B; multiplexing all local servers through one broker makes cross-server taint and secret-egress enforcement possible.
+
+## Roadmap
+
+- **Streamable HTTP transport:** Mediate remote/HTTP MCP servers alongside local stdio children.
+- **OS sandboxing:** Restrict child processes with OS primitives (e.g., Landlock, seccomp, `openat2`/`RESOLVE_BENEATH`, Windows Job Objects, or containers) to close raw-socket and symlink TOCTOU gaps.
+- **OPA integration:** Support external Rego policy evaluation and controlled one-shot declassification workflows.
+
+## Documentation
+
+- [docs/DEMO.md](docs/DEMO.md) — Step-by-step rug-pull and cross-server exfiltration demos using the offline fake servers
+- [docs/SCENARIOS.md](docs/SCENARIOS.md) — Full 8-scenario specification (including Base64 `secret_egress`, tool shadowing, path traversal, host spoofing, and documented false positive)
+- [docs/CONTRACT.md](docs/CONTRACT.md) — Package boundaries and security invariants
+- [docs/PLAN.md](docs/PLAN.md) — Original design rationale and adversarial plan review

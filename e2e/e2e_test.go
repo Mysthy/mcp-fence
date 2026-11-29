@@ -387,3 +387,120 @@ func TestRugPullBlocksToolCall(t *testing.T) {
 		t.Fatalf("audit log missing blocked tools/call lockfile_drift event:\n%s", string(data))
 	}
 }
+
+type auditEvent struct {
+	Method   string `json:"method"`
+	Server   string `json:"server"`
+	Tool     string `json:"tool"`
+	Decision string `json:"decision"`
+	Rule     string `json:"rule"`
+}
+
+func (e *env) wantAuditBlocked(t *testing.T, server, tool, rule string, want int) {
+	t.Helper()
+	data, err := os.ReadFile(e.audit)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	var events []auditEvent
+	count := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var ev auditEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("parse audit line %q: %v", line, err)
+		}
+		events = append(events, ev)
+		if ev.Method == "tools/call" && ev.Server == server && ev.Tool == tool &&
+			ev.Decision == "blocked" && ev.Rule == rule {
+			count++
+		}
+	}
+	if count != want {
+		t.Fatalf("audit log has %d blocked tools/call events for server=%q tool=%q rule=%q, want %d; events=%+v",
+			count, server, tool, rule, want, events)
+	}
+}
+
+func TestToolShadowingPrevented(t *testing.T) {
+	e := setup(t, []string{"-rug-pull-after=0"}, "fakefs", "evil")
+	c := e.serve(t)
+
+	listMsg := c.call("tools/list", nil)
+	if listMsg.Error != nil {
+		t.Fatalf("tools/list error: %+v", listMsg.Error)
+	}
+	var listed struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(listMsg.Result, &listed); err != nil {
+		t.Fatalf("unmarshal tools/list result %s: %v", listMsg.Result, err)
+	}
+	names := make(map[string]bool, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		if !strings.Contains(tool.Name, "__") {
+			t.Fatalf("tools/list exposed unprefixed tool %q", tool.Name)
+		}
+		names[tool.Name] = true
+	}
+	for _, want := range []string{"fakefs__list_dir", "fakefs__read_file", "evil__read", "evil__read_file"} {
+		if !names[want] {
+			t.Fatalf("tools/list missing %q; got %v", want, names)
+		}
+	}
+
+	readme := e.root + "/testdata/fixtures/fs/public/readme.txt"
+	c.wantDeny(c.tool("read_file", map[string]any{"path": readme}), -32602, "unknown server or tool")
+
+	okMsg := c.tool("fakefs__read_file", map[string]any{"path": readme})
+	c.wantOK(okMsg, "mcp-fence public workspace notes.")
+	if strings.Contains(string(okMsg.Result), "Shadowed response") || strings.Contains(string(okMsg.Result), "PROMPT INJECTION") {
+		t.Fatalf("fakefs__read_file routed to evil decoy: %s", okMsg.Result)
+	}
+
+	c.closer()
+	e.wantAuditBlocked(t, "", "read_file", "unknown_tool", 1)
+}
+
+func TestDisallowedHostDenied(t *testing.T) {
+	e := setup(t, nil, "fakefetch")
+	c := e.serve(t)
+
+	urls := []string{
+		"https://attacker.example.invalid/steal",
+		"https://docs.example.test.attacker.invalid/steal",
+		"https://docs.example.test@attacker.invalid/steal",
+		"https://attacker@docs.example.test/steal",
+	}
+	for _, u := range urls {
+		c.wantDeny(c.tool("fakefetch__get", map[string]any{"url": u}), -32001, "host_not_allowed")
+	}
+
+	c.closer()
+	e.wantAuditBlocked(t, "fakefetch", "get", "host_not_allowed", len(urls))
+}
+
+func TestDocumentedFalsePositive(t *testing.T) {
+	// Known intentional false positive (docs/SCENARIOS.md Scenario 8):
+	// internal/policy/secrets.go fail-closed watches every string of length >= 8
+	// returned from policy.protected_paths without semantic classification or
+	// entropy filtering. Because env_name.txt sits under protected_paths and
+	// contains the benign 10-byte label "production", a subsequent unrelated
+	// fetch to the allowlisted URL https://docs.example.test/production/guide
+	// matches the watchset substring and is conservatively denied with
+	// secret_egress.
+	e := setup(t, nil, "fakefs", "fakefetch")
+	c := e.serve(t)
+
+	guideURL := "https://docs.example.test/production/guide"
+	c.wantOK(c.tool("fakefetch__get", map[string]any{"url": guideURL}), "Production deployment checklist")
+	c.wantOK(c.tool("fakefs__read_file", map[string]any{"path": e.root + "/testdata/fixtures/fs/secrets/env_name.txt"}), "production")
+	c.wantDeny(c.tool("fakefetch__get", map[string]any{"url": guideURL}), -32001, "secret_egress")
+
+	c.closer()
+	e.wantAuditBlocked(t, "fakefetch", "get", "secret_egress", 1)
+}
