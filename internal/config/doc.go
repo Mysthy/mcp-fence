@@ -1,2 +1,2 @@
-// Package config is part of mcp-fence. See docs/CONTRACT.md.
+// Package config loads broker settings and filters child process environments.
 package config

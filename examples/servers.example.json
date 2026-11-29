@@ -1,0 +1,29 @@
+{
+  "servers": [
+    {
+      "name": "filesystem",
+      "command": "node",
+      "args": ["./node_modules/@modelcontextprotocol/server-filesystem/dist/index.js", "./workspace"],
+      "env_allow": [],
+      "role": "sensitive_reader",
+      "entrypoint": "./node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
+      "deps_lock": "./package-lock.json"
+    },
+    {
+      "name": "fetch",
+      "command": "uv",
+      "args": ["run", "--frozen", "--project", "./servers/fetch", "mcp-server-fetch"],
+      "env_allow": [],
+      "role": "sink",
+      "entrypoint": "./servers/fetch/src/mcp_server_fetch/server.py",
+      "deps_lock": "./servers/fetch/uv.lock"
+    }
+  ],
+  "policy": {
+    "fs_roots": ["./workspace"],
+    "allowed_hosts": ["example.org"],
+    "protected_paths": ["./workspace/private"],
+    "env_allow": [],
+    "tool_overrides": {}
+  }
+}
