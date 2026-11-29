@@ -77,6 +77,7 @@ type Broker struct {
 	environ       []string
 	baseDir       string
 	callTimeout   time.Duration
+	verifyTimeout time.Duration
 	clientName    string
 	clientVersion string
 
@@ -144,6 +145,7 @@ func New(opts Options) (*Broker, error) {
 		environ:       env,
 		baseDir:       opts.BaseDir,
 		callTimeout:   callTimeout,
+		verifyTimeout: defaultVerifyTimeout,
 		clientName:    clientName,
 		clientVersion: clientVersion,
 		children:      make(map[string]*childConn, len(opts.Config.Servers)),
@@ -300,8 +302,14 @@ func (b *Broker) closeChildren() {
 }
 
 func (b *Broker) verifyChild(cc *childConn, method string) error {
+	cc.verifyExecMu.Lock()
+	defer cc.verifyExecMu.Unlock()
+
 	rawTools, err := cc.fetchToolsList(cc.ctx)
 	if err != nil {
+		if cc.ctx.Err() != nil {
+			return cc.ctx.Err()
+		}
 		reason := fmt.Sprintf("lockfile verification failed: %v", err)
 		cc.markDrifted(reason)
 		b.logAudit(audit.Event{
@@ -331,6 +339,9 @@ func (b *Broker) verifyChild(cc *childConn, method string) error {
 	drifts := verifyAgainstLock(b.lock, cc.srv.Name, entry)
 	if len(drifts) > 0 {
 		diffText := lockfile.FormatDiff(drifts)
+		if diffText == "" {
+			diffText = "lockfile drift detected"
+		}
 		cc.markDrifted(diffText)
 		b.logAudit(audit.Event{
 			Server:   cc.srv.Name,
@@ -606,21 +617,35 @@ func (b *Broker) handleToolsList(ctx context.Context, writer *jsonrpc.Writer, ms
 	seenPrefixed := make(map[string]struct{})
 
 	for _, cc := range orderedChildren {
-		if err := cc.waitVerified(ctx); err != nil {
-			b.counters.Processed.Add(1)
-			b.counters.Blocked.Add(1)
+		verifyCtx, cancelVerify := context.WithTimeout(ctx, b.verifyWaitTimeout())
+		tools, drifted, err := cc.waitAndSnapshotTools(verifyCtx)
+		cancelVerify()
+		if err != nil {
+			if ctx.Err() != nil {
+				b.counters.Processed.Add(1)
+				b.counters.Blocked.Add(1)
+				b.logAudit(audit.Event{
+					RPCID:    formatRPCID(msg.ID),
+					Server:   cc.srv.Name,
+					Method:   msg.Method,
+					Decision: "blocked",
+					Rule:     "lockfile_drift",
+					Reason:   err.Error(),
+				})
+				_ = writer.Write(jsonrpc.NewErrorResponse(msg.ID, CodePolicyDenied, fmt.Sprintf("policy denied (lockfile_drift): server %q re-verification incomplete", cc.srv.Name)))
+				return
+			}
+			// Fail closed for this server: omit its tools when verification times out.
 			b.logAudit(audit.Event{
 				RPCID:    formatRPCID(msg.ID),
 				Server:   cc.srv.Name,
 				Method:   msg.Method,
 				Decision: "blocked",
-				Rule:     "verify_interrupted",
-				Reason:   err.Error(),
+				Rule:     "lockfile_drift",
+				Reason:   fmt.Sprintf("lockfile verification wait failed: %v", err),
 			})
-			_ = writer.Write(jsonrpc.NewErrorResponse(msg.ID, CodeInternalError, "verification interrupted"))
-			return
+			continue
 		}
-		tools, drifted := cc.snapshotTools()
 		if drifted {
 			continue
 		}
@@ -692,7 +717,7 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 			Decision: "blocked",
 			Rule:     "invalid_params",
 			Reason:   "tools/call requires params object",
-		}, "invalid params: expected object")
+		}, nil, "invalid params: expected object")
 		return
 	}
 
@@ -704,7 +729,7 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 			Decision: "blocked",
 			Rule:     "invalid_params",
 			Reason:   "tools/call params must be a JSON object",
-		}, "invalid params: expected object")
+		}, nil, "invalid params: expected object")
 		return
 	}
 
@@ -716,132 +741,127 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 			Decision: "blocked",
 			Rule:     "invalid_params",
 			Reason:   "tools/call requires non-empty tool name",
-		}, "invalid params: missing tool name")
+		}, nil, "invalid params: missing tool name")
 		return
 	}
 
 	arguments := rawParams["arguments"]
-	argsSHA := ""
-	if len(arguments) > 0 {
-		argsSHA = audit.Fingerprint(arguments)
-	}
 
-	cc, toolName, resolveErr := b.resolveToolTarget(ctx, prefixedName)
+	verifyCtx, cancelVerify := context.WithTimeout(ctx, b.verifyWaitTimeout())
+	defer cancelVerify()
+
+	cc, toolName, resolveDriftReason, resolveErr := b.resolveToolTarget(verifyCtx, prefixedName)
 	if resolveErr != nil {
-		code := CodeInvalidParams
-		rule := "unknown_tool"
 		if errors.Is(resolveErr, ErrLockfileDrift) {
-			code = CodePolicyDenied
-			rule = "lockfile_drift"
+			srvName := ""
+			if cc != nil {
+				srvName = cc.srv.Name
+			}
+			if errors.Is(resolveErr, context.DeadlineExceeded) || errors.Is(resolveErr, context.Canceled) {
+				b.rejectVerifyError(writer, msg.ID, rpcID, srvName, toolName, msg.Method, arguments, resolveErr)
+			} else {
+				b.rejectLockfileDrift(writer, msg.ID, rpcID, srvName, toolName, msg.Method, arguments, resolveDriftReason)
+			}
+			return
 		}
-		b.rejectToolCall(writer, msg.ID, code, audit.Event{
+		b.rejectToolCall(writer, msg.ID, CodeInvalidParams, audit.Event{
 			RPCID:    rpcID,
 			Tool:     prefixedName,
 			Method:   msg.Method,
 			Decision: "blocked",
-			Rule:     rule,
-			Reason:   resolveErr.Error(),
-			ArgsSHA:  argsSHA,
-		}, resolveErr.Error())
-		return
-	}
-
-	if err := cc.waitVerified(ctx); err != nil {
-		b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
-			RPCID:    rpcID,
-			Server:   cc.srv.Name,
-			Tool:     toolName,
-			Method:   msg.Method,
-			Decision: "blocked",
-			Rule:     "verify_interrupted",
-			Reason:   err.Error(),
-			ArgsSHA:  argsSHA,
-		}, "verification interrupted")
-		return
-	}
-
-	toolMeta, found, drifted, driftReason := cc.getTool(toolName)
-	if drifted {
-		b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
-			RPCID:    rpcID,
-			Server:   cc.srv.Name,
-			Tool:     toolName,
-			Method:   msg.Method,
-			Decision: "blocked",
-			Rule:     "lockfile_drift",
-			Reason:   driftReason,
-			ArgsSHA:  argsSHA,
-		}, fmt.Sprintf("server %q blocked due to lockfile drift", cc.srv.Name))
-		return
-	}
-	if !found {
-		b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
-			RPCID:    rpcID,
-			Server:   cc.srv.Name,
-			Tool:     toolName,
-			Method:   msg.Method,
-			Decision: "blocked",
 			Rule:     "unknown_tool",
-			Reason:   "tool is not in server's verified tool list",
-			ArgsSHA:  argsSHA,
-		}, fmt.Sprintf("tool %q not allowed: not in verified tool list", prefixedName))
+			Reason:   resolveErr.Error(),
+		}, arguments, resolveErr.Error())
 		return
 	}
 
-	pcall := policy.Call{
-		Server:      cc.srv.Name,
-		Tool:        toolName,
-		Args:        arguments,
-		Role:        policy.Role(cc.srv.Role),
-		Annotations: toolMeta.Annotations,
-	}
-	decision := b.policy.CheckCall(b.session, pcall)
-	if !decision.Allow {
-		b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
-			RPCID:    rpcID,
-			Server:   cc.srv.Name,
-			Tool:     toolName,
-			Method:   msg.Method,
-			Decision: "blocked",
-			Rule:     decision.Rule,
-			Reason:   decision.Reason,
-			ArgsSHA:  argsSHA,
-		}, fmt.Sprintf("policy denied (%s): %s", decision.Rule, decision.Reason))
-		return
-	}
+	var (
+		pcall  policy.Call
+		fwdRaw json.RawMessage
+	)
+	for {
+		toolMeta, found, drifted, driftReason, verifyGen, err := cc.waitAndGetTool(verifyCtx, toolName)
+		if err != nil {
+			b.rejectVerifyError(writer, msg.ID, rpcID, cc.srv.Name, toolName, msg.Method, arguments, err)
+			return
+		}
+		if drifted {
+			b.rejectLockfileDrift(writer, msg.ID, rpcID, cc.srv.Name, toolName, msg.Method, arguments, driftReason)
+			return
+		}
+		if !found {
+			b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
+				RPCID:    rpcID,
+				Server:   cc.srv.Name,
+				Tool:     toolName,
+				Method:   msg.Method,
+				Decision: "blocked",
+				Rule:     "unknown_tool",
+				Reason:   "tool is not in server's verified tool list",
+			}, arguments, fmt.Sprintf("tool %q not allowed: not in verified tool list", prefixedName))
+			return
+		}
 
-	fwdParams := make(map[string]json.RawMessage, len(rawParams))
-	for k, v := range rawParams {
-		fwdParams[k] = v
-	}
-	origNameRaw, err := json.Marshal(toolName)
-	if err != nil {
-		b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
-			RPCID:    rpcID,
-			Server:   cc.srv.Name,
-			Tool:     toolName,
-			Method:   msg.Method,
-			Decision: "blocked",
-			Rule:     "internal_error",
-			Reason:   err.Error(),
-			ArgsSHA:  argsSHA,
-		}, "failed to encode tool name")
-		return
-	}
-	fwdParams["name"] = origNameRaw
-	fwdRaw, err := json.Marshal(fwdParams)
-	if err != nil {
-		b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
-			RPCID:    rpcID,
-			Server:   cc.srv.Name,
-			Tool:     toolName,
-			Method:   msg.Method,
-			Decision: "blocked",
-			Rule:     "internal_error",
-			Reason:   err.Error(),
-			ArgsSHA:  argsSHA,
-		}, "failed to encode forwarded params")
-		return
+		pcall = policy.Call{
+			Server:      cc.srv.Name,
+			Tool:        toolName,
+			Args:        arguments,
+			Role:        policy.Role(cc.srv.Role),
+			Annotations: toolMeta.Annotations,
+		}
+		decision := b.policy.CheckCall(b.session, pcall)
+		if !decision.Allow {
+			b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
+				RPCID:    rpcID,
+				Server:   cc.srv.Name,
+				Tool:     toolName,
+				Method:   msg.Method,
+				Decision: "blocked",
+				Rule:     decision.Rule,
+				Reason:   decision.Reason,
+			}, arguments, fmt.Sprintf("policy denied (%s): %s", decision.Rule, decision.Reason))
+			return
+		}
+
+		if fwdRaw == nil {
+			fwdParams := make(map[string]json.RawMessage, len(rawParams))
+			for k, v := range rawParams {
+				fwdParams[k] = v
+			}
+			origNameRaw, err := json.Marshal(toolName)
+			if err != nil {
+				b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
+					RPCID:    rpcID,
+					Server:   cc.srv.Name,
+					Tool:     toolName,
+					Method:   msg.Method,
+					Decision: "blocked",
+					Rule:     "internal_error",
+					Reason:   err.Error(),
+				}, arguments, "failed to encode tool name")
+				return
+			}
+			fwdParams["name"] = origNameRaw
+			fwdRaw, err = json.Marshal(fwdParams)
+			if err != nil {
+				b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
+					RPCID:    rpcID,
+					Server:   cc.srv.Name,
+					Tool:     toolName,
+					Method:   msg.Method,
+					Decision: "blocked",
+					Rule:     "internal_error",
+					Reason:   err.Error(),
+				}, arguments, "failed to encode forwarded params")
+				return
+			}
+		}
+
+		// Re-check immediately before forwarding so a list_changed received
+		// during policy checks or encoding cannot slip a call through.
+		if cc.isVerifiedGen(verifyGen) {
+			break
+		}
 	}
 
 	clientIDKey := canonicalIDKey(msg.ID)
@@ -875,8 +895,7 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 			Decision: "blocked",
 			Rule:     "child_error",
 			Reason:   err.Error(),
-			ArgsSHA:  argsSHA,
-		}, fmt.Sprintf("child server %q error", cc.srv.Name))
+		}, arguments, fmt.Sprintf("child server %q error", cc.srv.Name))
 		return
 	}
 
@@ -888,14 +907,13 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 
 	b.counters.Processed.Add(1)
 	b.counters.Allowed.Add(1)
-	b.logAudit(audit.Event{
+	b.logAuditArgs(audit.Event{
 		RPCID:    rpcID,
 		Server:   cc.srv.Name,
 		Tool:     toolName,
 		Method:   msg.Method,
 		Decision: "allowed",
-		ArgsSHA:  argsSHA,
-	})
+	}, arguments)
 
 	reply := &jsonrpc.Message{
 		JSONRPC: "2.0",
@@ -906,10 +924,62 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 	_ = writer.Write(reply)
 }
 
-func (b *Broker) rejectToolCall(writer *jsonrpc.Writer, id json.RawMessage, code int, ev audit.Event, clientMsg string) {
+func (b *Broker) verifyWaitTimeout() time.Duration {
+	if b.verifyTimeout > 0 {
+		return b.verifyTimeout
+	}
+	return defaultVerifyTimeout
+}
+
+func (b *Broker) rejectLockfileDrift(
+	writer *jsonrpc.Writer,
+	id json.RawMessage,
+	rpcID, server, tool, method string,
+	args []byte,
+	reason string,
+) {
+	if reason == "" {
+		reason = "lockfile drift detected"
+	}
+	b.rejectToolCall(writer, id, CodePolicyDenied, audit.Event{
+		RPCID:    rpcID,
+		Server:   server,
+		Tool:     tool,
+		Method:   method,
+		Decision: "blocked",
+		Rule:     "lockfile_drift",
+		Reason:   reason,
+	}, args, fmt.Sprintf("policy denied (lockfile_drift): server %q blocked due to lockfile drift", server))
+}
+
+func (b *Broker) rejectVerifyError(
+	writer *jsonrpc.Writer,
+	id json.RawMessage,
+	rpcID, server, tool, method string,
+	args []byte,
+	err error,
+) {
+	clientMsg := fmt.Sprintf("policy denied (lockfile_drift): server %q re-verification incomplete", server)
+	reason := fmt.Sprintf("lockfile verification did not complete: %v", err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		clientMsg = fmt.Sprintf("policy denied (lockfile_drift): server %q re-verification timed out", server)
+		reason = fmt.Sprintf("lockfile verification timed out: %v", err)
+	}
+	b.rejectToolCall(writer, id, CodePolicyDenied, audit.Event{
+		RPCID:    rpcID,
+		Server:   server,
+		Tool:     tool,
+		Method:   method,
+		Decision: "blocked",
+		Rule:     "lockfile_drift",
+		Reason:   reason,
+	}, args, clientMsg)
+}
+
+func (b *Broker) rejectToolCall(writer *jsonrpc.Writer, id json.RawMessage, code int, ev audit.Event, args []byte, clientMsg string) {
 	b.counters.Processed.Add(1)
 	b.counters.Blocked.Add(1)
-	b.logAudit(ev)
+	b.logAuditArgs(ev, args)
 	_ = writer.Write(jsonrpc.NewErrorResponse(id, code, clientMsg))
 }
 
@@ -925,7 +995,7 @@ func (b *Broker) snapshotChildren() []*childConn {
 	return out
 }
 
-func (b *Broker) resolveToolTarget(ctx context.Context, prefixed string) (*childConn, string, error) {
+func (b *Broker) resolveToolTarget(ctx context.Context, prefixed string) (*childConn, string, string, error) {
 	type match struct {
 		cc   *childConn
 		tool string
@@ -938,30 +1008,42 @@ func (b *Broker) resolveToolTarget(ctx context.Context, prefixed string) (*child
 		}
 	}
 	if len(matches) == 0 {
-		return nil, "", fmt.Errorf("unknown server or tool %q", prefixed)
+		return nil, "", "", fmt.Errorf("unknown server or tool %q", prefixed)
 	}
 	if len(matches) == 1 {
-		return matches[0].cc, matches[0].tool, nil
+		return matches[0].cc, matches[0].tool, "", nil
 	}
 
 	// Disambiguate when one server name is a "<other>__<suffix>" prefix of another.
 	var verifiedMatches []match
 	for _, m := range matches {
-		if err := m.cc.waitVerified(ctx); err != nil {
-			return nil, "", err
+		_, found, drifted, driftReason, _, err := m.cc.waitAndGetTool(ctx, m.tool)
+		if err != nil {
+			return m.cc, m.tool, "", fmt.Errorf("%w: %w", ErrLockfileDrift, err)
 		}
-		_, found, drifted, _ := m.cc.getTool(m.tool)
 		if drifted {
-			return nil, "", fmt.Errorf("%w: server %q blocked due to lockfile drift", ErrLockfileDrift, m.cc.srv.Name)
+			return m.cc, m.tool, driftReason, ErrLockfileDrift
 		}
 		if found {
 			verifiedMatches = append(verifiedMatches, m)
 		}
 	}
 	if len(verifiedMatches) == 1 {
-		return verifiedMatches[0].cc, verifiedMatches[0].tool, nil
+		return verifiedMatches[0].cc, verifiedMatches[0].tool, "", nil
 	}
-	return nil, "", fmt.Errorf("ambiguous or unknown tool %q", prefixed)
+	return nil, "", "", fmt.Errorf("ambiguous or unknown tool %q", prefixed)
+}
+
+// logAuditArgs records ev with an args_sha fingerprint of args (omitted when args is empty).
+func (b *Broker) logAuditArgs(ev audit.Event, args []byte) {
+	if b.audit == nil {
+		return
+	}
+	if len(args) == 0 {
+		_ = b.audit.Log(ev)
+		return
+	}
+	_ = b.audit.LogWithArgs(ev, args)
 }
 
 func (b *Broker) logAudit(ev audit.Event) {

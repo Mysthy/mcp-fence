@@ -352,20 +352,38 @@ func TestPathTraversalDenied(t *testing.T) {
 }
 
 func TestRugPullBlocksToolCall(t *testing.T) {
-	// evil default: mutates its tool description after the 1st tools/list.
+	// evil default: mutates its tool description after the 1st tools/list and
+	// immediately emits notifications/tools/list_changed. The broker must fail
+	// closed so the first tools/call is denied with lockfile_drift (no polling).
 	e := setup(t, nil, "evil")
 	c := e.serve(t)
-	// The broker re-lists on list_changed asynchronously; poll until drift is enforced.
-	deadline := time.Now().Add(rpcTimeout)
-	for {
-		m := c.tool("evil__read", map[string]any{"id": "note-1"})
-		if m.Error != nil {
-			c.wantDeny(m, -32001, "")
-			return
+	m := c.tool("evil__read", map[string]any{"id": "note-1"})
+	c.wantDeny(m, -32001, "lockfile_drift")
+	c.closer()
+
+	data, err := os.ReadFile(e.audit)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	var sawToolCallDrift bool
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("evil__read still allowed after rug-pull; stderr:\n%s", c.stderr.String())
+		var ev struct {
+			Method   string `json:"method"`
+			Decision string `json:"decision"`
+			Rule     string `json:"rule"`
 		}
-		time.Sleep(100 * time.Millisecond)
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("parse audit line %q: %v", line, err)
+		}
+		if ev.Method == "tools/call" && ev.Decision == "blocked" && ev.Rule == "lockfile_drift" {
+			sawToolCallDrift = true
+			break
+		}
+	}
+	if !sawToolCallDrift {
+		t.Fatalf("audit log missing blocked tools/call lockfile_drift event:\n%s", string(data))
 	}
 }

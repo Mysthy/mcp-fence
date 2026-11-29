@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	defaultCallTimeout = 30 * time.Second
-	childKillGrace     = 200 * time.Millisecond
+	defaultCallTimeout   = 30 * time.Second
+	defaultVerifyTimeout = 5 * time.Second
+	childKillGrace       = 200 * time.Millisecond
 )
 
 // Child represents a running stdio MCP server process or an in-memory test double.
@@ -162,13 +163,16 @@ type childConn struct {
 	closedErr error
 
 	// Verification and cached tool state.
-	stateMu       sync.Mutex
-	drifted       bool
-	driftReason   string
-	tools         map[string]cachedTool
-	orderedTools  []cachedTool
-	verifyPending int
-	verifyDone    chan struct{}
+	verifyExecMu sync.Mutex
+	stateMu      sync.Mutex
+	drifted      bool
+	driftReason  string
+	tools        map[string]cachedTool
+	orderedTools []cachedTool
+	verifying    bool
+	verifyDirty  bool
+	verifyGen    uint64
+	verifyDone   chan struct{}
 
 	// Callbacks set by Broker for runtime notifications and unexpected server requests.
 	onListChanged   func(cc *childConn) error
@@ -263,9 +267,11 @@ func (cc *childConn) readLoop() {
 
 func (cc *childConn) triggerReverify() {
 	cc.stateMu.Lock()
-	needSpawn := cc.verifyPending == 0
-	cc.verifyPending++
+	cc.verifyGen++
+	cc.verifyDirty = true
+	needSpawn := !cc.verifying
 	if needSpawn {
+		cc.verifying = true
 		cc.verifyDone = make(chan struct{})
 	}
 	cc.stateMu.Unlock()
@@ -279,9 +285,10 @@ func (cc *childConn) triggerReverify() {
 func (cc *childConn) runReverifyLoop() {
 	defer cc.verifyWG.Done()
 	for {
-		if cc.ctx.Err() != nil {
-			cc.stateMu.Lock()
-			cc.verifyPending = 0
+		cc.stateMu.Lock()
+		if cc.ctx.Err() != nil || !cc.verifyDirty {
+			cc.verifying = false
+			cc.verifyDirty = false
 			if cc.verifyDone != nil {
 				close(cc.verifyDone)
 				cc.verifyDone = nil
@@ -289,46 +296,109 @@ func (cc *childConn) runReverifyLoop() {
 			cc.stateMu.Unlock()
 			return
 		}
+		cc.verifyDirty = false
+		cc.stateMu.Unlock()
 
 		_ = cc.onListChanged(cc)
-
-		cc.stateMu.Lock()
-		cc.verifyPending--
-		if cc.verifyPending <= 0 {
-			cc.verifyPending = 0
-			if cc.verifyDone != nil {
-				close(cc.verifyDone)
-				cc.verifyDone = nil
-			}
-			cc.stateMu.Unlock()
-			return
-		}
-		cc.stateMu.Unlock()
 	}
 }
 
-func (cc *childConn) waitVerified(ctx context.Context) error {
+// waitAndGetTool blocks until any pending or in-flight lockfile verification
+// for this child finishes (bounded by ctx), then atomically returns the tool
+// metadata, drift state, and verification generation.
+func (cc *childConn) waitAndGetTool(ctx context.Context, name string) (cachedTool, bool, bool, string, uint64, error) {
 	for {
 		cc.stateMu.Lock()
-		ch := cc.verifyDone
+		if cc.drifted {
+			reason := cc.driftReason
+			cc.stateMu.Unlock()
+			return cachedTool{}, false, true, reason, 0, nil
+		}
+		if cc.verifying || cc.verifyDirty {
+			ch := cc.verifyDone
+			cc.stateMu.Unlock()
+			if ch == nil {
+				continue
+			}
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return cachedTool{}, false, false, "", 0, ctx.Err()
+			case <-cc.ctx.Done():
+				return cachedTool{}, false, false, "", 0, cc.ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			cc.stateMu.Unlock()
+			return cachedTool{}, false, false, "", 0, err
+		}
+		if err := cc.ctx.Err(); err != nil {
+			cc.stateMu.Unlock()
+			return cachedTool{}, false, false, "", 0, err
+		}
+		t, ok := cc.tools[name]
+		gen := cc.verifyGen
 		cc.stateMu.Unlock()
-		if ch == nil {
-			return nil
+		return t, ok, false, "", gen, nil
+	}
+}
+
+// isVerifiedGen reports whether the child remains verified at gen with no
+// drift, pending re-verification, or shutdown.
+func (cc *childConn) isVerifiedGen(gen uint64) bool {
+	cc.stateMu.Lock()
+	defer cc.stateMu.Unlock()
+	return !cc.drifted && !cc.verifying && !cc.verifyDirty && cc.verifyGen == gen && cc.ctx.Err() == nil
+}
+
+// waitAndSnapshotTools blocks until any pending or in-flight lockfile
+// verification finishes (bounded by ctx), then atomically returns the verified
+// tool list and drift state.
+func (cc *childConn) waitAndSnapshotTools(ctx context.Context) ([]cachedTool, bool, error) {
+	for {
+		cc.stateMu.Lock()
+		if cc.drifted {
+			cc.stateMu.Unlock()
+			return nil, true, nil
 		}
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-cc.ctx.Done():
-			return cc.ctx.Err()
+		if cc.verifying || cc.verifyDirty {
+			ch := cc.verifyDone
+			cc.stateMu.Unlock()
+			if ch == nil {
+				continue
+			}
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			case <-cc.ctx.Done():
+				return nil, false, cc.ctx.Err()
+			}
 		}
+		if err := ctx.Err(); err != nil {
+			cc.stateMu.Unlock()
+			return nil, false, err
+		}
+		if err := cc.ctx.Err(); err != nil {
+			cc.stateMu.Unlock()
+			return nil, false, err
+		}
+		out := append([]cachedTool(nil), cc.orderedTools...)
+		cc.stateMu.Unlock()
+		return out, false, nil
 	}
 }
 
 func (cc *childConn) markDrifted(reason string) {
+	if reason == "" {
+		reason = "lockfile drift detected"
+	}
 	cc.stateMu.Lock()
 	defer cc.stateMu.Unlock()
 	cc.drifted = true
+	cc.verifyGen++
 	if cc.driftReason == "" || reason != "" {
 		cc.driftReason = reason
 	}
@@ -355,25 +425,6 @@ func (cc *childConn) isDrifted() (bool, string) {
 	cc.stateMu.Lock()
 	defer cc.stateMu.Unlock()
 	return cc.drifted, cc.driftReason
-}
-
-func (cc *childConn) getTool(name string) (cachedTool, bool, bool, string) {
-	cc.stateMu.Lock()
-	defer cc.stateMu.Unlock()
-	if cc.drifted {
-		return cachedTool{}, false, true, cc.driftReason
-	}
-	t, ok := cc.tools[name]
-	return t, ok, false, ""
-}
-
-func (cc *childConn) snapshotTools() ([]cachedTool, bool) {
-	cc.stateMu.Lock()
-	defer cc.stateMu.Unlock()
-	if cc.drifted {
-		return nil, true
-	}
-	return append([]cachedTool(nil), cc.orderedTools...), false
 }
 
 func (cc *childConn) failAllPending(err error) {
