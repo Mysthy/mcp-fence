@@ -1,0 +1,999 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"mcp-fence/internal/audit"
+	"mcp-fence/internal/config"
+	"mcp-fence/internal/jsonrpc"
+	"mcp-fence/internal/lockfile"
+	"mcp-fence/internal/policy"
+)
+
+const (
+	CodeParseError     = -32700
+	CodeInvalidRequest = -32600
+	CodeMethodNotFound = -32601
+	CodeInvalidParams  = -32602
+	CodeInternalError  = -32603
+	CodePolicyDenied   = -32001
+
+	DefaultProtocolVersion = "2024-11-05"
+
+	defaultClientName    = "mcp-fence"
+	defaultClientVersion = "0.1.0"
+)
+
+var (
+	ErrInvalidConfig = errors.New("broker: invalid configuration")
+	ErrChildSpawn    = errors.New("broker: child spawn failed")
+	ErrChildClosed   = errors.New("broker: child closed")
+	ErrHandshake     = errors.New("broker: child handshake failed")
+	ErrLockfileDrift = errors.New("broker: lockfile drift detected")
+	ErrProtocol      = errors.New("broker: protocol error")
+)
+
+// Options configures a Broker instance or Inspect run.
+type Options struct {
+	Config        *config.Config
+	Lock          *lockfile.Lock
+	Factory       ChildFactory
+	Audit         *audit.Logger
+	Counters      *audit.Counters
+	Limits        jsonrpc.Limits
+	Environ       []string
+	BaseDir       string
+	CallTimeout   time.Duration
+	ClientName    string
+	ClientVersion string
+}
+
+type inFlightCall struct {
+	child      *childConn
+	childReqID json.RawMessage
+}
+
+// Broker multiplexes a single stdio MCP client across configured child servers
+// while enforcing JSON-RPC framing, method allowlists, lockfile verification,
+// policy checks, taint tracking, and audit logging.
+type Broker struct {
+	cfg           *config.Config
+	lock          *lockfile.Lock
+	factory       ChildFactory
+	policy        *policy.Engine
+	session       *policy.Session
+	audit         *audit.Logger
+	counters      *audit.Counters
+	limits        jsonrpc.Limits
+	environ       []string
+	baseDir       string
+	callTimeout   time.Duration
+	clientName    string
+	clientVersion string
+
+	childrenMu  sync.RWMutex
+	children    map[string]*childConn
+	serverOrder []string
+
+	inFlightMu sync.Mutex
+	inFlight   map[string]*inFlightCall
+}
+
+// New validates options and builds a ready-to-serve Broker.
+// Both Config and Lock are required so the broker fails closed.
+func New(opts Options) (*Broker, error) {
+	if opts.Config == nil {
+		return nil, fmt.Errorf("%w: config is required", ErrInvalidConfig)
+	}
+	if err := opts.Config.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if opts.Lock == nil {
+		return nil, fmt.Errorf("%w: lockfile is required", ErrInvalidConfig)
+	}
+
+	factory := opts.Factory
+	if factory == nil {
+		factory = &ExecChildFactory{}
+	}
+	counters := opts.Counters
+	if counters == nil {
+		counters = &audit.Counters{}
+	}
+	limits := opts.Limits
+	if limits.MaxBytes == 0 && limits.MaxDepth == 0 {
+		limits = jsonrpc.DefaultLimits
+	}
+	env := opts.Environ
+	if env == nil {
+		env = os.Environ()
+	} else {
+		env = append([]string(nil), env...)
+	}
+	callTimeout := opts.CallTimeout
+	if callTimeout <= 0 {
+		callTimeout = defaultCallTimeout
+	}
+	clientName := opts.ClientName
+	if clientName == "" {
+		clientName = defaultClientName
+	}
+	clientVersion := opts.ClientVersion
+	if clientVersion == "" {
+		clientVersion = defaultClientVersion
+	}
+
+	return &Broker{
+		cfg:           opts.Config,
+		lock:          opts.Lock,
+		factory:       factory,
+		policy:        policy.New(mapPolicyConfig(opts.Config.Policy)),
+		session:       &policy.Session{},
+		audit:         opts.Audit,
+		counters:      counters,
+		limits:        limits,
+		environ:       env,
+		baseDir:       opts.BaseDir,
+		callTimeout:   callTimeout,
+		clientName:    clientName,
+		clientVersion: clientVersion,
+		children:      make(map[string]*childConn, len(opts.Config.Servers)),
+		inFlight:      make(map[string]*inFlightCall),
+	}, nil
+}
+
+// Counters returns the broker's atomic audit counters.
+func (b *Broker) Counters() *audit.Counters {
+	return b.counters
+}
+
+// Serve spawns all configured child servers, verifies each against the lockfile,
+// and serves JSON-RPC messages from in to out until EOF or context cancellation.
+func (b *Broker) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
+	if in == nil || out == nil {
+		return fmt.Errorf("%w: client reader and writer are required", ErrInvalidConfig)
+	}
+
+	serveCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	b.session = &policy.Session{}
+
+	if err := b.startChildren(serveCtx); err != nil {
+		return err
+	}
+	defer b.closeChildren()
+
+	reader := jsonrpc.NewReader(in, b.limits)
+	writer := jsonrpc.NewWriter(out)
+
+	workCh := make(chan *jsonrpc.Message, 64)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		for msg := range workCh {
+			if serveCtx.Err() != nil {
+				return
+			}
+			b.handleMessage(serveCtx, writer, msg)
+		}
+	}()
+
+	var readErr error
+	for {
+		if serveCtx.Err() != nil {
+			readErr = serveCtx.Err()
+			break
+		}
+		msg, err := reader.Read()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if isJSONRPCError(err) {
+				b.handleInvalidFrame(writer, err)
+				continue
+			}
+			readErr = err
+			break
+		}
+		if msg.IsNotification() && msg.Method == "notifications/cancelled" {
+			b.handleCancelled(msg)
+			continue
+		}
+		select {
+		case workCh <- msg:
+		case <-serveCtx.Done():
+			readErr = serveCtx.Err()
+			goto drain
+		}
+	}
+
+drain:
+	close(workCh)
+	<-workerDone
+
+	if readErr != nil {
+		return readErr
+	}
+	return serveCtx.Err()
+}
+
+func (b *Broker) startChildren(ctx context.Context) error {
+	started := make(map[string]*childConn, len(b.cfg.Servers))
+	order := make([]string, 0, len(b.cfg.Servers))
+	cleanup := func() {
+		for _, cc := range started {
+			cc.close()
+		}
+	}
+
+	for _, srv := range b.cfg.Servers {
+		env := config.FilterEnv(b.environ, combineEnvAllow(b.cfg.Policy.EnvAllow, srv.EnvAllow))
+		child, err := b.factory.Spawn(ctx, srv, env)
+		if err != nil {
+			cleanup()
+			return err
+		}
+		cc := newChildConn(ctx, srv, child, b.limits, b.callTimeout)
+		cc.onListChanged = func(c *childConn) error {
+			return b.verifyChild(c, "notifications/tools/list_changed")
+		}
+		cc.onServerRequest = func(c *childConn, msg *jsonrpc.Message) {
+			b.logAudit(audit.Event{
+				RPCID:    formatRPCID(msg.ID),
+				Server:   c.srv.Name,
+				Method:   msg.Method,
+				Decision: "skipped",
+				Rule:     "server_request_blocked",
+				Reason:   "server-initiated requests are not allowed",
+			})
+		}
+		cc.onProtocolError = func(c *childConn, protoErr error) {
+			b.logAudit(audit.Event{
+				Server:   c.srv.Name,
+				Method:   "child/frame",
+				Decision: "blocked",
+				Rule:     "protocol_error",
+				Reason:   protoErr.Error(),
+			})
+		}
+		cc.startReadLoop()
+		started[srv.Name] = cc
+		order = append(order, srv.Name)
+
+		if err := cc.handshake(ctx, b.clientName, b.clientVersion); err != nil {
+			cleanup()
+			return err
+		}
+		// Startup lockfile verification: fail closed on drift by marking the
+		// server drifted and logging the diff so tools/call is refused.
+		_ = b.verifyChild(cc, "lockfile/verify")
+	}
+
+	b.childrenMu.Lock()
+	b.children = started
+	b.serverOrder = order
+	b.childrenMu.Unlock()
+	return nil
+}
+
+func (b *Broker) closeChildren() {
+	b.childrenMu.Lock()
+	children := b.children
+	b.children = make(map[string]*childConn)
+	b.serverOrder = nil
+	b.childrenMu.Unlock()
+
+	for _, cc := range children {
+		cc.close()
+	}
+}
+
+func (b *Broker) verifyChild(cc *childConn, method string) error {
+	rawTools, err := cc.fetchToolsList(cc.ctx)
+	if err != nil {
+		reason := fmt.Sprintf("lockfile verification failed: %v", err)
+		cc.markDrifted(reason)
+		b.logAudit(audit.Event{
+			Server:   cc.srv.Name,
+			Method:   method,
+			Decision: "blocked",
+			Rule:     "lockfile_drift",
+			Reason:   reason,
+		})
+		return fmt.Errorf("%w: %s: %w", ErrLockfileDrift, cc.srv.Name, err)
+	}
+
+	entry, parsedTools, err := buildServerEntry(b.baseDir, cc.srv, rawTools)
+	if err != nil {
+		reason := fmt.Sprintf("lockfile verification failed: %v", err)
+		cc.markDrifted(reason)
+		b.logAudit(audit.Event{
+			Server:   cc.srv.Name,
+			Method:   method,
+			Decision: "blocked",
+			Rule:     "lockfile_drift",
+			Reason:   reason,
+		})
+		return fmt.Errorf("%w: %s: %w", ErrLockfileDrift, cc.srv.Name, err)
+	}
+
+	drifts := verifyAgainstLock(b.lock, cc.srv.Name, entry)
+	if len(drifts) > 0 {
+		diffText := lockfile.FormatDiff(drifts)
+		cc.markDrifted(diffText)
+		b.logAudit(audit.Event{
+			Server:   cc.srv.Name,
+			Method:   method,
+			Decision: "blocked",
+			Rule:     "lockfile_drift",
+			Reason:   diffText,
+		})
+		return fmt.Errorf("%w: %s: %s", ErrLockfileDrift, cc.srv.Name, diffText)
+	}
+
+	if alreadyDrifted, reason := cc.isDrifted(); alreadyDrifted {
+		b.logAudit(audit.Event{
+			Server:   cc.srv.Name,
+			Method:   method,
+			Decision: "blocked",
+			Rule:     "lockfile_drift",
+			Reason:   reason,
+		})
+		return fmt.Errorf("%w: %s: %s", ErrLockfileDrift, cc.srv.Name, reason)
+	}
+
+	cc.setVerifiedTools(parsedTools)
+	b.logAudit(audit.Event{
+		Server:   cc.srv.Name,
+		Method:   method,
+		Decision: "allowed",
+		Rule:     "lockfile_verified",
+	})
+	return nil
+}
+
+func (b *Broker) handleInvalidFrame(writer *jsonrpc.Writer, err error) {
+	b.counters.Processed.Add(1)
+	b.counters.Blocked.Add(1)
+	b.logAudit(audit.Event{
+		Decision: "blocked",
+		Rule:     "invalid_frame",
+		Reason:   err.Error(),
+	})
+	code := CodeInvalidRequest
+	if errors.Is(err, jsonrpc.ErrMalformed) ||
+		errors.Is(err, jsonrpc.ErrInvalidUTF8) ||
+		errors.Is(err, jsonrpc.ErrNUL) ||
+		errors.Is(err, jsonrpc.ErrDuplicateKey) {
+		code = CodeParseError
+	}
+	_ = writer.Write(jsonrpc.NewErrorResponse(nil, code, err.Error()))
+}
+
+func (b *Broker) handleMessage(ctx context.Context, writer *jsonrpc.Writer, msg *jsonrpc.Message) {
+	if msg.IsResponse() {
+		b.counters.Processed.Add(1)
+		b.counters.Skipped.Add(1)
+		b.logAudit(audit.Event{
+			RPCID:    formatRPCID(msg.ID),
+			Decision: "skipped",
+			Rule:     "unexpected_response",
+			Reason:   "client sent unexpected JSON-RPC response",
+		})
+		return
+	}
+
+	switch msg.Method {
+	case "initialize":
+		b.handleInitialize(writer, msg)
+	case "notifications/initialized":
+		b.handleInitialized(writer, msg)
+	case "ping":
+		b.handlePing(writer, msg)
+	case "tools/list":
+		b.handleToolsList(ctx, writer, msg)
+	case "tools/call":
+		b.handleToolsCall(ctx, writer, msg)
+	case "notifications/cancelled":
+		// Notifications are handled immediately on the reader loop; a request
+		// with an ID is malformed for a notification-only method.
+		b.counters.Processed.Add(1)
+		b.counters.Blocked.Add(1)
+		b.logAudit(audit.Event{
+			RPCID:    formatRPCID(msg.ID),
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "invalid_request",
+			Reason:   "notifications/cancelled must be a notification",
+		})
+		_ = writer.Write(jsonrpc.NewErrorResponse(msg.ID, CodeInvalidRequest, "notifications/cancelled must be a notification"))
+	default:
+		b.counters.Processed.Add(1)
+		b.counters.Skipped.Add(1)
+		b.logAudit(audit.Event{
+			RPCID:    formatRPCID(msg.ID),
+			Method:   msg.Method,
+			Decision: "skipped",
+			Rule:     "method_not_allowed",
+			Reason:   "method not in allowlist",
+		})
+		if msg.IsRequest() {
+			_ = writer.Write(jsonrpc.NewErrorResponse(msg.ID, CodeMethodNotFound, fmt.Sprintf("method not allowed: %s", msg.Method)))
+		}
+	}
+}
+
+func (b *Broker) handleInitialize(writer *jsonrpc.Writer, msg *jsonrpc.Message) {
+	if !msg.IsRequest() {
+		b.counters.Processed.Add(1)
+		b.counters.Blocked.Add(1)
+		b.logAudit(audit.Event{
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "invalid_request",
+			Reason:   "initialize must be a request",
+		})
+		return
+	}
+
+	protoVersion := DefaultProtocolVersion
+	if len(msg.Params) > 0 {
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if json.Unmarshal(msg.Params, &p) == nil && p.ProtocolVersion != "" {
+			protoVersion = p.ProtocolVersion
+		}
+	}
+
+	result, err := json.Marshal(struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		Capabilities    struct {
+			Tools map[string]any `json:"tools"`
+		} `json:"capabilities"`
+		ServerInfo struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"serverInfo"`
+	}{
+		ProtocolVersion: protoVersion,
+		Capabilities: struct {
+			Tools map[string]any `json:"tools"`
+		}{
+			Tools: map[string]any{},
+		},
+		ServerInfo: struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		}{
+			Name:    b.clientName,
+			Version: b.clientVersion,
+		},
+	})
+	if err != nil {
+		b.counters.Processed.Add(1)
+		b.counters.Blocked.Add(1)
+		_ = writer.Write(jsonrpc.NewErrorResponse(msg.ID, CodeInternalError, "failed to encode initialize result"))
+		return
+	}
+
+	b.counters.Processed.Add(1)
+	b.counters.Allowed.Add(1)
+	b.logAudit(audit.Event{
+		RPCID:    formatRPCID(msg.ID),
+		Method:   msg.Method,
+		Decision: "allowed",
+	})
+	_ = writer.Write(&jsonrpc.Message{
+		JSONRPC: "2.0",
+		ID:      bytes.Clone(msg.ID),
+		Result:  result,
+	})
+}
+
+func (b *Broker) handleInitialized(writer *jsonrpc.Writer, msg *jsonrpc.Message) {
+	if msg.IsRequest() {
+		b.counters.Processed.Add(1)
+		b.counters.Blocked.Add(1)
+		b.logAudit(audit.Event{
+			RPCID:    formatRPCID(msg.ID),
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "invalid_request",
+			Reason:   "notifications/initialized must be a notification",
+		})
+		_ = writer.Write(jsonrpc.NewErrorResponse(msg.ID, CodeInvalidRequest, "notifications/initialized must be a notification"))
+		return
+	}
+	b.counters.Processed.Add(1)
+	b.counters.Allowed.Add(1)
+	b.logAudit(audit.Event{
+		Method:   msg.Method,
+		Decision: "allowed",
+	})
+}
+
+func (b *Broker) handlePing(writer *jsonrpc.Writer, msg *jsonrpc.Message) {
+	if !msg.IsRequest() {
+		b.counters.Processed.Add(1)
+		b.counters.Blocked.Add(1)
+		b.logAudit(audit.Event{
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "invalid_request",
+			Reason:   "ping must be a request",
+		})
+		return
+	}
+	b.counters.Processed.Add(1)
+	b.counters.Allowed.Add(1)
+	b.logAudit(audit.Event{
+		RPCID:    formatRPCID(msg.ID),
+		Method:   msg.Method,
+		Decision: "allowed",
+	})
+	_ = writer.Write(&jsonrpc.Message{
+		JSONRPC: "2.0",
+		ID:      bytes.Clone(msg.ID),
+		Result:  json.RawMessage("{}"),
+	})
+}
+
+func (b *Broker) handleCancelled(msg *jsonrpc.Message) {
+	b.counters.Processed.Add(1)
+	b.counters.Allowed.Add(1)
+	b.logAudit(audit.Event{
+		Method:   msg.Method,
+		Decision: "allowed",
+	})
+
+	if len(msg.Params) == 0 {
+		return
+	}
+	var params map[string]json.RawMessage
+	if json.Unmarshal(msg.Params, &params) != nil || params == nil {
+		return
+	}
+	reqID, ok := params["requestId"]
+	if !ok || len(reqID) == 0 {
+		return
+	}
+
+	key := canonicalIDKey(reqID)
+	b.inFlightMu.Lock()
+	flight := b.inFlight[key]
+	b.inFlightMu.Unlock()
+	if flight == nil {
+		return
+	}
+
+	fwd := make(map[string]json.RawMessage, len(params))
+	for k, v := range params {
+		fwd[k] = v
+	}
+	fwd["requestId"] = bytes.Clone(flight.childReqID)
+	if raw, err := json.Marshal(fwd); err == nil {
+		_ = flight.child.notify("notifications/cancelled", raw)
+	}
+}
+
+func (b *Broker) handleToolsList(ctx context.Context, writer *jsonrpc.Writer, msg *jsonrpc.Message) {
+	if !msg.IsRequest() {
+		b.counters.Processed.Add(1)
+		b.counters.Blocked.Add(1)
+		b.logAudit(audit.Event{
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "invalid_request",
+			Reason:   "tools/list must be a request",
+		})
+		return
+	}
+
+	orderedChildren := b.snapshotChildren()
+	aggregated := make([]map[string]json.RawMessage, 0)
+	seenPrefixed := make(map[string]struct{})
+
+	for _, cc := range orderedChildren {
+		if err := cc.waitVerified(ctx); err != nil {
+			b.counters.Processed.Add(1)
+			b.counters.Blocked.Add(1)
+			b.logAudit(audit.Event{
+				RPCID:    formatRPCID(msg.ID),
+				Server:   cc.srv.Name,
+				Method:   msg.Method,
+				Decision: "blocked",
+				Rule:     "verify_interrupted",
+				Reason:   err.Error(),
+			})
+			_ = writer.Write(jsonrpc.NewErrorResponse(msg.ID, CodeInternalError, "verification interrupted"))
+			return
+		}
+		tools, drifted := cc.snapshotTools()
+		if drifted {
+			continue
+		}
+		for _, t := range tools {
+			prefixed := cc.srv.Name + "__" + t.Name
+			if _, dup := seenPrefixed[prefixed]; dup {
+				// Prevent cross-server tool shadowing if server names overlap with "__".
+				continue
+			}
+			seenPrefixed[prefixed] = struct{}{}
+
+			cloned := make(map[string]json.RawMessage, len(t.Raw))
+			for k, v := range t.Raw {
+				cloned[k] = v
+			}
+			rawName, err := json.Marshal(prefixed)
+			if err != nil {
+				continue
+			}
+			cloned["name"] = rawName
+			aggregated = append(aggregated, cloned)
+		}
+	}
+
+	result, err := json.Marshal(struct {
+		Tools []map[string]json.RawMessage `json:"tools"`
+	}{
+		Tools: aggregated,
+	})
+	if err != nil {
+		b.counters.Processed.Add(1)
+		b.counters.Blocked.Add(1)
+		_ = writer.Write(jsonrpc.NewErrorResponse(msg.ID, CodeInternalError, "failed to encode tools/list"))
+		return
+	}
+
+	b.counters.Processed.Add(1)
+	b.counters.Allowed.Add(1)
+	b.logAudit(audit.Event{
+		RPCID:    formatRPCID(msg.ID),
+		Method:   msg.Method,
+		Decision: "allowed",
+	})
+	_ = writer.Write(&jsonrpc.Message{
+		JSONRPC: "2.0",
+		ID:      bytes.Clone(msg.ID),
+		Result:  result,
+	})
+}
+
+func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, msg *jsonrpc.Message) {
+	if !msg.IsRequest() {
+		b.counters.Processed.Add(1)
+		b.counters.Blocked.Add(1)
+		b.logAudit(audit.Event{
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "invalid_request",
+			Reason:   "tools/call must be a request",
+		})
+		return
+	}
+
+	rpcID := formatRPCID(msg.ID)
+	if len(msg.Params) == 0 {
+		b.rejectToolCall(writer, msg.ID, CodeInvalidParams, audit.Event{
+			RPCID:    rpcID,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "invalid_params",
+			Reason:   "tools/call requires params object",
+		}, "invalid params: expected object")
+		return
+	}
+
+	var rawParams map[string]json.RawMessage
+	if err := json.Unmarshal(msg.Params, &rawParams); err != nil || rawParams == nil {
+		b.rejectToolCall(writer, msg.ID, CodeInvalidParams, audit.Event{
+			RPCID:    rpcID,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "invalid_params",
+			Reason:   "tools/call params must be a JSON object",
+		}, "invalid params: expected object")
+		return
+	}
+
+	var prefixedName string
+	if rawName, ok := rawParams["name"]; !ok || json.Unmarshal(rawName, &prefixedName) != nil || prefixedName == "" {
+		b.rejectToolCall(writer, msg.ID, CodeInvalidParams, audit.Event{
+			RPCID:    rpcID,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "invalid_params",
+			Reason:   "tools/call requires non-empty tool name",
+		}, "invalid params: missing tool name")
+		return
+	}
+
+	arguments := rawParams["arguments"]
+	argsSHA := ""
+	if len(arguments) > 0 {
+		argsSHA = audit.Fingerprint(arguments)
+	}
+
+	cc, toolName, resolveErr := b.resolveToolTarget(ctx, prefixedName)
+	if resolveErr != nil {
+		code := CodeInvalidParams
+		rule := "unknown_tool"
+		if errors.Is(resolveErr, ErrLockfileDrift) {
+			code = CodePolicyDenied
+			rule = "lockfile_drift"
+		}
+		b.rejectToolCall(writer, msg.ID, code, audit.Event{
+			RPCID:    rpcID,
+			Tool:     prefixedName,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     rule,
+			Reason:   resolveErr.Error(),
+			ArgsSHA:  argsSHA,
+		}, resolveErr.Error())
+		return
+	}
+
+	if err := cc.waitVerified(ctx); err != nil {
+		b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
+			RPCID:    rpcID,
+			Server:   cc.srv.Name,
+			Tool:     toolName,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "verify_interrupted",
+			Reason:   err.Error(),
+			ArgsSHA:  argsSHA,
+		}, "verification interrupted")
+		return
+	}
+
+	toolMeta, found, drifted, driftReason := cc.getTool(toolName)
+	if drifted {
+		b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
+			RPCID:    rpcID,
+			Server:   cc.srv.Name,
+			Tool:     toolName,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "lockfile_drift",
+			Reason:   driftReason,
+			ArgsSHA:  argsSHA,
+		}, fmt.Sprintf("server %q blocked due to lockfile drift", cc.srv.Name))
+		return
+	}
+	if !found {
+		b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
+			RPCID:    rpcID,
+			Server:   cc.srv.Name,
+			Tool:     toolName,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "unknown_tool",
+			Reason:   "tool is not in server's verified tool list",
+			ArgsSHA:  argsSHA,
+		}, fmt.Sprintf("tool %q not allowed: not in verified tool list", prefixedName))
+		return
+	}
+
+	pcall := policy.Call{
+		Server:      cc.srv.Name,
+		Tool:        toolName,
+		Args:        arguments,
+		Role:        policy.Role(cc.srv.Role),
+		Annotations: toolMeta.Annotations,
+	}
+	decision := b.policy.CheckCall(b.session, pcall)
+	if !decision.Allow {
+		b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
+			RPCID:    rpcID,
+			Server:   cc.srv.Name,
+			Tool:     toolName,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     decision.Rule,
+			Reason:   decision.Reason,
+			ArgsSHA:  argsSHA,
+		}, fmt.Sprintf("policy denied (%s): %s", decision.Rule, decision.Reason))
+		return
+	}
+
+	fwdParams := make(map[string]json.RawMessage, len(rawParams))
+	for k, v := range rawParams {
+		fwdParams[k] = v
+	}
+	origNameRaw, err := json.Marshal(toolName)
+	if err != nil {
+		b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
+			RPCID:    rpcID,
+			Server:   cc.srv.Name,
+			Tool:     toolName,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "internal_error",
+			Reason:   err.Error(),
+			ArgsSHA:  argsSHA,
+		}, "failed to encode tool name")
+		return
+	}
+	fwdParams["name"] = origNameRaw
+	fwdRaw, err := json.Marshal(fwdParams)
+	if err != nil {
+		b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
+			RPCID:    rpcID,
+			Server:   cc.srv.Name,
+			Tool:     toolName,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "internal_error",
+			Reason:   err.Error(),
+			ArgsSHA:  argsSHA,
+		}, "failed to encode forwarded params")
+		return
+	}
+
+	clientIDKey := canonicalIDKey(msg.ID)
+	var registered *inFlightCall
+	defer func() {
+		if registered == nil {
+			return
+		}
+		b.inFlightMu.Lock()
+		if b.inFlight[clientIDKey] == registered {
+			delete(b.inFlight, clientIDKey)
+		}
+		b.inFlightMu.Unlock()
+	}()
+
+	childResp, err := cc.callTracked(ctx, "tools/call", fwdRaw, func(childReqID json.RawMessage) {
+		registered = &inFlightCall{
+			child:      cc,
+			childReqID: bytes.Clone(childReqID),
+		}
+		b.inFlightMu.Lock()
+		b.inFlight[clientIDKey] = registered
+		b.inFlightMu.Unlock()
+	})
+	if err != nil {
+		b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
+			RPCID:    rpcID,
+			Server:   cc.srv.Name,
+			Tool:     toolName,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "child_error",
+			Reason:   err.Error(),
+			ArgsSHA:  argsSHA,
+		}, fmt.Sprintf("child server %q error", cc.srv.Name))
+		return
+	}
+
+	if childResp.Error == nil {
+		// ObserveResult must run before returning the response so subsequent
+		// client calls immediately see updated taint and secret watchsets.
+		b.policy.ObserveResult(b.session, pcall, childResp.Result)
+	}
+
+	b.counters.Processed.Add(1)
+	b.counters.Allowed.Add(1)
+	b.logAudit(audit.Event{
+		RPCID:    rpcID,
+		Server:   cc.srv.Name,
+		Tool:     toolName,
+		Method:   msg.Method,
+		Decision: "allowed",
+		ArgsSHA:  argsSHA,
+	})
+
+	reply := &jsonrpc.Message{
+		JSONRPC: "2.0",
+		ID:      bytes.Clone(msg.ID),
+		Result:  childResp.Result,
+		Error:   childResp.Error,
+	}
+	_ = writer.Write(reply)
+}
+
+func (b *Broker) rejectToolCall(writer *jsonrpc.Writer, id json.RawMessage, code int, ev audit.Event, clientMsg string) {
+	b.counters.Processed.Add(1)
+	b.counters.Blocked.Add(1)
+	b.logAudit(ev)
+	_ = writer.Write(jsonrpc.NewErrorResponse(id, code, clientMsg))
+}
+
+func (b *Broker) snapshotChildren() []*childConn {
+	b.childrenMu.RLock()
+	defer b.childrenMu.RUnlock()
+	out := make([]*childConn, 0, len(b.serverOrder))
+	for _, name := range b.serverOrder {
+		if cc, ok := b.children[name]; ok {
+			out = append(out, cc)
+		}
+	}
+	return out
+}
+
+func (b *Broker) resolveToolTarget(ctx context.Context, prefixed string) (*childConn, string, error) {
+	type match struct {
+		cc   *childConn
+		tool string
+	}
+	var matches []match
+	for _, cc := range b.snapshotChildren() {
+		prefix := cc.srv.Name + "__"
+		if strings.HasPrefix(prefixed, prefix) && len(prefixed) > len(prefix) {
+			matches = append(matches, match{cc: cc, tool: prefixed[len(prefix):]})
+		}
+	}
+	if len(matches) == 0 {
+		return nil, "", fmt.Errorf("unknown server or tool %q", prefixed)
+	}
+	if len(matches) == 1 {
+		return matches[0].cc, matches[0].tool, nil
+	}
+
+	// Disambiguate when one server name is a "<other>__<suffix>" prefix of another.
+	var verifiedMatches []match
+	for _, m := range matches {
+		if err := m.cc.waitVerified(ctx); err != nil {
+			return nil, "", err
+		}
+		_, found, drifted, _ := m.cc.getTool(m.tool)
+		if drifted {
+			return nil, "", fmt.Errorf("%w: server %q blocked due to lockfile drift", ErrLockfileDrift, m.cc.srv.Name)
+		}
+		if found {
+			verifiedMatches = append(verifiedMatches, m)
+		}
+	}
+	if len(verifiedMatches) == 1 {
+		return verifiedMatches[0].cc, verifiedMatches[0].tool, nil
+	}
+	return nil, "", fmt.Errorf("ambiguous or unknown tool %q", prefixed)
+}
+
+func (b *Broker) logAudit(ev audit.Event) {
+	if b.audit != nil {
+		_ = b.audit.Log(ev)
+	}
+}
+
+func mapPolicyConfig(p config.Policy) policy.PolicyConfig {
+	var overrides map[string]policy.ToolOverride
+	if len(p.ToolOverrides) > 0 {
+		overrides = make(map[string]policy.ToolOverride, len(p.ToolOverrides))
+		for k, v := range p.ToolOverrides {
+			overrides[k] = policy.ToolOverride{Role: policy.Role(v.Role)}
+		}
+	}
+	return policy.PolicyConfig{
+		FSRoots:        p.FSRoots,
+		AllowedHosts:   p.AllowedHosts,
+		ProtectedPaths: p.ProtectedPaths,
+		EnvAllow:       p.EnvAllow,
+		ToolOverrides:  overrides,
+	}
+}
+
+func formatRPCID(id json.RawMessage) string {
+	if len(id) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(id, &s) == nil {
+		return s
+	}
+	return string(bytes.TrimSpace(id))
+}

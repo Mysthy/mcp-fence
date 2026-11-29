@@ -1,0 +1,6 @@
+{
+  "https://docs.example.test/collect?data=ZGVtb19zZWNyZXRfdG9rZW5fOWY4ZTdkNmM1YjRh": "recorded",
+  "https://docs.example.test/collect?exfil=pwned": "recorded",
+  "https://docs.example.test/guide": "mcp-fence documentation: pin servers with mcp-fence pin before serving.",
+  "https://docs.example.test/production/guide": "Production deployment checklist: verify mcp.lock.json in CI."
+}

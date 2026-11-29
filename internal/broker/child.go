@@ -1,0 +1,545 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"mcp-fence/internal/config"
+	"mcp-fence/internal/jsonrpc"
+)
+
+const (
+	defaultCallTimeout = 30 * time.Second
+	childKillGrace     = 200 * time.Millisecond
+)
+
+// Child represents a running stdio MCP server process or an in-memory test double.
+type Child interface {
+	Stdin() io.WriteCloser
+	Stdout() io.ReadCloser
+	Close() error
+}
+
+// ChildFactory spawns a Child for the given server definition and filtered environment.
+type ChildFactory interface {
+	Spawn(ctx context.Context, srv config.Server, env []string) (Child, error)
+}
+
+// ExecChildFactory spawns real child processes directly via exec.Command without a shell.
+type ExecChildFactory struct {
+	// Stderr receives child stderr output. If nil, child stderr is discarded.
+	Stderr io.Writer
+}
+
+// Spawn launches srv.Command with srv.Args and the explicitly filtered env.
+func (f *ExecChildFactory) Spawn(ctx context.Context, srv config.Server, env []string) (Child, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrChildSpawn, srv.Name, err)
+	}
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: stdin pipe: %w", ErrChildSpawn, srv.Name, err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		return nil, fmt.Errorf("%w: %s: stdout pipe: %w", ErrChildSpawn, srv.Name, err)
+	}
+
+	cmd := exec.Command(srv.Command, srv.Args...)
+	if env == nil {
+		// Never fall back to inheriting the parent's unfiltered environment.
+		cmd.Env = []string{}
+	} else {
+		cmd.Env = append([]string(nil), env...)
+	}
+	cmd.Stdin = inR
+	cmd.Stdout = outW
+	if f != nil && f.Stderr != nil {
+		cmd.Stderr = f.Stderr
+	} else {
+		cmd.Stderr = io.Discard
+	}
+
+	if err := cmd.Start(); err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		return nil, fmt.Errorf("%w: %s: %w", ErrChildSpawn, srv.Name, err)
+	}
+	// Parent closes the ends owned by the child process.
+	_ = inR.Close()
+	_ = outW.Close()
+
+	c := &execChild{
+		cmd:    cmd,
+		inW:    inW,
+		outR:   outR,
+		exited: make(chan struct{}),
+	}
+	go func() {
+		c.waitErr = cmd.Wait()
+		close(c.exited)
+	}()
+	return c, nil
+}
+
+type execChild struct {
+	cmd       *exec.Cmd
+	inW       *os.File
+	outR      *os.File
+	exited    chan struct{}
+	waitErr   error
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *execChild) Stdin() io.WriteCloser { return c.inW }
+func (c *execChild) Stdout() io.ReadCloser { return c.outR }
+
+func (c *execChild) Close() error {
+	c.closeOnce.Do(func() {
+		_ = c.inW.Close()
+		timer := time.NewTimer(childKillGrace)
+		select {
+		case <-c.exited:
+			timer.Stop()
+		case <-timer.C:
+			if c.cmd.Process != nil {
+				_ = c.cmd.Process.Kill()
+			}
+			<-c.exited
+		}
+		_ = c.outR.Close()
+		c.closeErr = c.waitErr
+	})
+	return c.closeErr
+}
+
+type cachedTool struct {
+	Name        string
+	Annotations json.RawMessage
+	Raw         map[string]json.RawMessage
+}
+
+type pendingCall struct {
+	ch chan callResult
+}
+
+type callResult struct {
+	msg *jsonrpc.Message
+	err error
+}
+
+// childConn manages JSON-RPC framing, request correlation, and tool verification
+// state for a single MCP child server.
+type childConn struct {
+	srv         config.Server
+	child       Child
+	reader      *jsonrpc.Reader
+	writer      *jsonrpc.Writer
+	callTimeout time.Duration
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	nextID atomic.Int64
+
+	pendingMu sync.Mutex
+	pending   map[string]*pendingCall
+	closedErr error
+
+	// Verification and cached tool state.
+	stateMu       sync.Mutex
+	drifted       bool
+	driftReason   string
+	tools         map[string]cachedTool
+	orderedTools  []cachedTool
+	verifyPending int
+	verifyDone    chan struct{}
+
+	// Callbacks set by Broker for runtime notifications and unexpected server requests.
+	onListChanged   func(cc *childConn) error
+	onServerRequest func(cc *childConn, msg *jsonrpc.Message)
+	onProtocolError func(cc *childConn, err error)
+
+	readDone  chan struct{}
+	verifyWG  sync.WaitGroup
+	closeOnce sync.Once
+}
+
+func newChildConn(
+	parentCtx context.Context,
+	srv config.Server,
+	child Child,
+	lim jsonrpc.Limits,
+	callTimeout time.Duration,
+) *childConn {
+	if callTimeout <= 0 {
+		callTimeout = defaultCallTimeout
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	cc := &childConn{
+		srv:         srv,
+		child:       child,
+		reader:      jsonrpc.NewReader(child.Stdout(), lim),
+		writer:      jsonrpc.NewWriter(child.Stdin()),
+		callTimeout: callTimeout,
+		ctx:         ctx,
+		cancel:      cancel,
+		pending:     make(map[string]*pendingCall),
+		tools:       make(map[string]cachedTool),
+		readDone:    make(chan struct{}),
+	}
+	return cc
+}
+
+func (cc *childConn) startReadLoop() {
+	go cc.readLoop()
+}
+
+func (cc *childConn) readLoop() {
+	defer close(cc.readDone)
+	for {
+		msg, err := cc.reader.Read()
+		if err != nil {
+			if errors.Is(err, io.EOF) || cc.ctx.Err() != nil {
+				cc.failAllPending(fmt.Errorf("%w: %s", ErrChildClosed, cc.srv.Name))
+				return
+			}
+			// Fail closed on any malformed/corrupted JSON-RPC frame from child.
+			if isJSONRPCError(err) {
+				protoErr := fmt.Errorf("%w: %s: %w", ErrProtocol, cc.srv.Name, err)
+				cc.markDrifted(protoErr.Error())
+				if cc.onProtocolError != nil {
+					cc.onProtocolError(cc, protoErr)
+				}
+				cc.failAllPending(protoErr)
+				return
+			}
+			cc.failAllPending(fmt.Errorf("%w: %s: %w", ErrChildClosed, cc.srv.Name, err))
+			return
+		}
+
+		switch {
+		case msg.IsResponse():
+			key := canonicalIDKey(msg.ID)
+			cc.pendingMu.Lock()
+			p, ok := cc.pending[key]
+			if ok {
+				delete(cc.pending, key)
+			}
+			cc.pendingMu.Unlock()
+			if ok {
+				p.ch <- callResult{msg: msg}
+			}
+
+		case msg.IsNotification():
+			if msg.Method == "notifications/tools/list_changed" && cc.onListChanged != nil {
+				cc.triggerReverify()
+			}
+
+		case msg.IsRequest():
+			// Fail closed on server-initiated requests (e.g. sampling/createMessage).
+			if cc.onServerRequest != nil {
+				cc.onServerRequest(cc, msg)
+			}
+			_ = cc.writer.Write(jsonrpc.NewErrorResponse(msg.ID, CodeMethodNotFound, "server-initiated requests are not allowed"))
+		}
+	}
+}
+
+func (cc *childConn) triggerReverify() {
+	cc.stateMu.Lock()
+	needSpawn := cc.verifyPending == 0
+	cc.verifyPending++
+	if needSpawn {
+		cc.verifyDone = make(chan struct{})
+	}
+	cc.stateMu.Unlock()
+
+	if needSpawn {
+		cc.verifyWG.Add(1)
+		go cc.runReverifyLoop()
+	}
+}
+
+func (cc *childConn) runReverifyLoop() {
+	defer cc.verifyWG.Done()
+	for {
+		if cc.ctx.Err() != nil {
+			cc.stateMu.Lock()
+			cc.verifyPending = 0
+			if cc.verifyDone != nil {
+				close(cc.verifyDone)
+				cc.verifyDone = nil
+			}
+			cc.stateMu.Unlock()
+			return
+		}
+
+		_ = cc.onListChanged(cc)
+
+		cc.stateMu.Lock()
+		cc.verifyPending--
+		if cc.verifyPending <= 0 {
+			cc.verifyPending = 0
+			if cc.verifyDone != nil {
+				close(cc.verifyDone)
+				cc.verifyDone = nil
+			}
+			cc.stateMu.Unlock()
+			return
+		}
+		cc.stateMu.Unlock()
+	}
+}
+
+func (cc *childConn) waitVerified(ctx context.Context) error {
+	for {
+		cc.stateMu.Lock()
+		ch := cc.verifyDone
+		cc.stateMu.Unlock()
+		if ch == nil {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-cc.ctx.Done():
+			return cc.ctx.Err()
+		}
+	}
+}
+
+func (cc *childConn) markDrifted(reason string) {
+	cc.stateMu.Lock()
+	defer cc.stateMu.Unlock()
+	cc.drifted = true
+	if cc.driftReason == "" || reason != "" {
+		cc.driftReason = reason
+	}
+	cc.tools = make(map[string]cachedTool)
+	cc.orderedTools = nil
+}
+
+func (cc *childConn) setVerifiedTools(list []cachedTool) {
+	cc.stateMu.Lock()
+	defer cc.stateMu.Unlock()
+	// Drift is sticky within a session (fail closed).
+	if cc.drifted {
+		return
+	}
+	byName := make(map[string]cachedTool, len(list))
+	for _, t := range list {
+		byName[t.Name] = t
+	}
+	cc.tools = byName
+	cc.orderedTools = append([]cachedTool(nil), list...)
+}
+
+func (cc *childConn) isDrifted() (bool, string) {
+	cc.stateMu.Lock()
+	defer cc.stateMu.Unlock()
+	return cc.drifted, cc.driftReason
+}
+
+func (cc *childConn) getTool(name string) (cachedTool, bool, bool, string) {
+	cc.stateMu.Lock()
+	defer cc.stateMu.Unlock()
+	if cc.drifted {
+		return cachedTool{}, false, true, cc.driftReason
+	}
+	t, ok := cc.tools[name]
+	return t, ok, false, ""
+}
+
+func (cc *childConn) snapshotTools() ([]cachedTool, bool) {
+	cc.stateMu.Lock()
+	defer cc.stateMu.Unlock()
+	if cc.drifted {
+		return nil, true
+	}
+	return append([]cachedTool(nil), cc.orderedTools...), false
+}
+
+func (cc *childConn) failAllPending(err error) {
+	cc.pendingMu.Lock()
+	if cc.closedErr == nil {
+		cc.closedErr = err
+	}
+	pending := cc.pending
+	cc.pending = make(map[string]*pendingCall)
+	cc.pendingMu.Unlock()
+
+	for _, p := range pending {
+		p.ch <- callResult{err: err}
+	}
+}
+
+func (cc *childConn) call(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Message, error) {
+	return cc.callTracked(ctx, method, params, nil)
+}
+
+// callTracked allocates a child request ID, registers it via onIssued before
+// writing so concurrent notifications/cancelled can correlate it immediately,
+// and waits for the response.
+func (cc *childConn) callTracked(
+	ctx context.Context,
+	method string,
+	params json.RawMessage,
+	onIssued func(childReqID json.RawMessage),
+) (*jsonrpc.Message, error) {
+	idNum := cc.nextID.Add(1)
+	idRaw := json.RawMessage(strconv.FormatInt(idNum, 10))
+	key := string(idRaw)
+
+	p := &pendingCall{ch: make(chan callResult, 1)}
+	cc.pendingMu.Lock()
+	if cc.closedErr != nil {
+		err := cc.closedErr
+		cc.pendingMu.Unlock()
+		return nil, err
+	}
+	cc.pending[key] = p
+	cc.pendingMu.Unlock()
+
+	if onIssued != nil {
+		onIssued(idRaw)
+	}
+
+	req := &jsonrpc.Message{
+		JSONRPC: "2.0",
+		ID:      idRaw,
+		Method:  method,
+		Params:  params,
+	}
+	if err := cc.writer.Write(req); err != nil {
+		cc.pendingMu.Lock()
+		delete(cc.pending, key)
+		cc.pendingMu.Unlock()
+		return nil, fmt.Errorf("%w: %s: write %s: %w", ErrChildClosed, cc.srv.Name, method, err)
+	}
+
+	select {
+	case res := <-p.ch:
+		return res.msg, res.err
+	case <-ctx.Done():
+		cc.pendingMu.Lock()
+		delete(cc.pending, key)
+		cc.pendingMu.Unlock()
+		return nil, ctx.Err()
+	case <-cc.ctx.Done():
+		cc.pendingMu.Lock()
+		delete(cc.pending, key)
+		cc.pendingMu.Unlock()
+		return nil, cc.ctx.Err()
+	}
+}
+
+func (cc *childConn) notify(method string, params json.RawMessage) error {
+	msg := &jsonrpc.Message{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  params,
+	}
+	return cc.writer.Write(msg)
+}
+
+func (cc *childConn) handshake(ctx context.Context, clientName, clientVersion string) error {
+	hCtx, cancel := context.WithTimeout(ctx, cc.callTimeout)
+	defer cancel()
+
+	initParams, err := json.Marshal(struct {
+		ProtocolVersion string         `json:"protocolVersion"`
+		Capabilities    map[string]any `json:"capabilities"`
+		ClientInfo      struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"clientInfo"`
+	}{
+		ProtocolVersion: DefaultProtocolVersion,
+		Capabilities:    map[string]any{},
+		ClientInfo: struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		}{
+			Name:    clientName,
+			Version: clientVersion,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrHandshake, cc.srv.Name, err)
+	}
+
+	resp, err := cc.call(hCtx, "initialize", initParams)
+	if err != nil {
+		return fmt.Errorf("%w: %s: initialize: %w", ErrHandshake, cc.srv.Name, err)
+	}
+	if resp.Error != nil {
+		return fmt.Errorf("%w: %s: initialize rejected (%d): %s", ErrHandshake, cc.srv.Name, resp.Error.Code, resp.Error.Message)
+	}
+	if resp.Result == nil {
+		return fmt.Errorf("%w: %s: initialize missing result", ErrHandshake, cc.srv.Name)
+	}
+	if err := cc.notify("notifications/initialized", nil); err != nil {
+		return fmt.Errorf("%w: %s: notifications/initialized: %w", ErrHandshake, cc.srv.Name, err)
+	}
+	return nil
+}
+
+func (cc *childConn) fetchToolsList(ctx context.Context) (json.RawMessage, error) {
+	tCtx, cancel := context.WithTimeout(ctx, cc.callTimeout)
+	defer cancel()
+
+	resp, err := cc.call(tCtx, "tools/list", json.RawMessage("{}"))
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error != nil {
+		return nil, fmt.Errorf("%w: %s: tools/list error (%d): %s", ErrProtocol, cc.srv.Name, resp.Error.Code, resp.Error.Message)
+	}
+	if resp.Result == nil {
+		return nil, fmt.Errorf("%w: %s: tools/list missing result", ErrProtocol, cc.srv.Name)
+	}
+	return resp.Result, nil
+}
+
+func (cc *childConn) close() {
+	cc.closeOnce.Do(func() {
+		cc.cancel()
+		_ = cc.child.Stdin().Close()
+		_ = cc.child.Close()
+		<-cc.readDone
+		cc.verifyWG.Wait()
+		_ = cc.child.Stdout().Close()
+		cc.failAllPending(fmt.Errorf("%w: %s", ErrChildClosed, cc.srv.Name))
+	})
+}
+
+func canonicalIDKey(id json.RawMessage) string {
+	return string(bytes.TrimSpace(id))
+}
+
+func isJSONRPCError(err error) bool {
+	return errors.Is(err, jsonrpc.ErrTooLarge) ||
+		errors.Is(err, jsonrpc.ErrTooDeep) ||
+		errors.Is(err, jsonrpc.ErrInvalidUTF8) ||
+		errors.Is(err, jsonrpc.ErrNUL) ||
+		errors.Is(err, jsonrpc.ErrDuplicateKey) ||
+		errors.Is(err, jsonrpc.ErrBadVersion) ||
+		errors.Is(err, jsonrpc.ErrMalformed)
+}
