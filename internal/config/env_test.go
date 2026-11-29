@@ -49,6 +49,38 @@ func TestFilterEnv(t *testing.T) {
 			win:   []string{},
 		},
 		{name: "empty result cannot inherit parent", unix: []string{}, win: []string{}},
+		{
+			name: "duplicate PATH keeps last in deterministic order",
+			env:  []string{"PATH=/first", "HOME=/h", "PATH=/second", "PATH=/third"},
+			unix: []string{"PATH=/third", "HOME=/h"},
+			win:  []string{"PATH=/third", "HOME=/h"},
+		},
+		{
+			name:  "windows deduplicates mixed case Path and PATH keeping last",
+			env:   []string{"Path=C:\\old", "TEMP=C:\\t", "PATH=C:\\new"},
+			allow: []string{"Path"},
+			unix:  []string{"Path=C:\\old", "TEMP=C:\\t", "PATH=C:\\new"},
+			win:   []string{"PATH=C:\\new", "TEMP=C:\\t"},
+		},
+		{
+			name: "windows deduplicates implicit PATH when Path comes last",
+			env:  []string{"PATH=C:\\old", "Path=C:\\new"},
+			unix: []string{"PATH=C:\\old"},
+			win:  []string{"Path=C:\\new"},
+		},
+		{
+			name:  "duplicate allowlisted variables keep last",
+			env:   []string{"LANG=en", "API_KEY=old", "api_key=new", "LANG=fr"},
+			allow: []string{"LANG", "API_KEY"},
+			unix:  []string{"LANG=fr", "API_KEY=old"},
+			win:   []string{"LANG=fr", "api_key=new"},
+		},
+		{
+			name: "non-ASCII confusable does not match implicit defaults",
+			env:  []string{"\u017fYSTEMROOT=evil", "SYSTEMROOT=good"},
+			unix: []string{"SYSTEMROOT=good"},
+			win:  []string{"SYSTEMROOT=good"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := filterEnv(tc.env, tc.allow, false); !reflect.DeepEqual(got, tc.unix) {
@@ -65,5 +97,20 @@ func TestFilterEnv(t *testing.T) {
 				t.Errorf("FilterEnv() = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestFilterEnvDeterministic(t *testing.T) {
+	env := []string{"PATH=/1", "HOME=/a", "TEMP=/t1", "Path=/2", "LANG=en", "PATH=/3", "TEMP=/t2", "LANG=fr"}
+	allow := []string{"LANG"}
+	wantUnix := []string{"PATH=/3", "HOME=/a", "TEMP=/t2", "LANG=fr"}
+	wantWin := []string{"PATH=/3", "HOME=/a", "TEMP=/t2", "LANG=fr"}
+	for range 50 {
+		if got := filterEnv(env, allow, false); !reflect.DeepEqual(got, wantUnix) {
+			t.Fatalf("Unix nondeterministic: %q, want %q", got, wantUnix)
+		}
+		if got := filterEnv(env, allow, true); !reflect.DeepEqual(got, wantWin) {
+			t.Fatalf("Windows nondeterministic: %q, want %q", got, wantWin)
+		}
 	}
 }

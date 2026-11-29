@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -100,6 +101,29 @@ func TestDecodeRejections(t *testing.T) {
 		{"fractional code", `{"jsonrpc":"2.0","id":1,"error":{"code":0.5,"message":"x"}}`, Limits{}, ErrMalformed},
 		{"missing message", `{"jsonrpc":"2.0","id":1,"error":{"code":0}}`, Limits{}, ErrMalformed},
 		{"null message", `{"jsonrpc":"2.0","id":1,"error":{"code":0,"message":null}}`, Limits{}, ErrMalformed},
+		{"lone high surrogate key", `{"jsonrpc":"2.0","method":"ping","params":{"\uD800":1}}`, Limits{}, ErrInvalidUTF8},
+		{"lone low surrogate key", `{"jsonrpc":"2.0","method":"ping","params":{"\uDC00":1}}`, Limits{}, ErrInvalidUTF8},
+		{"lone high surrogate value", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uDBFF"}}`, Limits{}, ErrInvalidUTF8},
+		{"lone low surrogate value", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uDFFF"}}`, Limits{}, ErrInvalidUTF8},
+		{"misordered surrogates key", `{"jsonrpc":"2.0","method":"ping","params":{"\uDC00\uD800":1}}`, Limits{}, ErrInvalidUTF8},
+		{"misordered surrogates value", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uDC00\uD800"}}`, Limits{}, ErrInvalidUTF8},
+		{"two high surrogates", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uD800\uD800"}}`, Limits{}, ErrInvalidUTF8},
+		{"high surrogate then non-surrogate", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uD800\u0041"}}`, Limits{}, ErrInvalidUTF8},
+		{"high surrogate then char", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uD800x"}}`, Limits{}, ErrInvalidUTF8},
+		{"high surrogate then valid pair", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uD800\uD83D\uDE00"}}`, Limits{}, ErrInvalidUTF8},
+		{"valid pair then lone low surrogate", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uD83D\uDE00\uDE00"}}`, Limits{}, ErrInvalidUTF8},
+		{"escaped backslash then lone surrogate", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\\\uD800"}}`, Limits{}, ErrInvalidUTF8},
+		{"lowercase lone surrogate", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\ud800"}}`, Limits{}, ErrInvalidUTF8},
+		{"distinct lone surrogates not duplicate", `{"\uD800":1,"\uD801":2}`, Limits{}, ErrInvalidUTF8},
+		{"distinct lone surrogates in params", `{"jsonrpc":"2.0","method":"ping","params":{"\uD800":1,"\uD801":2}}`, Limits{}, ErrInvalidUTF8},
+		{"malformed unicode escape", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uZZZZ"}}`, Limits{}, ErrMalformed},
+		{"high surrogate then malformed escape", `{"jsonrpc":"2.0","method":"ping","params":{"a":"\uD800\uZZZZ"}}`, Limits{}, ErrMalformed},
+		{"duplicate valid surrogate pair key", `{"jsonrpc":"2.0","id":1,"result":{"😀":1,"\uD83D\uDE00":2}}`, Limits{}, ErrDuplicateKey},
+		{"duplicate valid surrogate pair reversed", `{"jsonrpc":"2.0","id":1,"result":{"\uD83D\uDE00":1,"😀":2}}`, Limits{}, ErrDuplicateKey},
+		{"duplicate lowercase surrogate pair key", `{"jsonrpc":"2.0","method":"ping","params":{"😀":1,"\ud83d\ude00":2}}`, Limits{}, ErrDuplicateKey},
+		{"escaped nul in method", `{"jsonrpc":"2.0","method":"ping\u0000"}`, Limits{}, ErrNUL},
+		{"escaped nul only method", `{"jsonrpc":"2.0","method":"\u0000"}`, Limits{}, ErrNUL},
+		{"escaped nul in request method", `{"jsonrpc":"2.0","id":1,"method":"tools/\u0000call"}`, Limits{}, ErrNUL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, err := Decode([]byte(tc.wire), tc.lim)
@@ -156,6 +180,8 @@ func TestEncodeRejections(t *testing.T) {
 		{&Message{JSONRPC: "2.0", Method: "\xff"}, ErrInvalidUTF8},
 		{&Message{JSONRPC: "2.0", Method: "ping", Params: json.RawMessage("{")}, ErrMalformed},
 		{&Message{JSONRPC: "2.0", Method: "ping", Params: json.RawMessage(`[{"x":0,"x":1}]`)}, ErrDuplicateKey},
+		{&Message{JSONRPC: "2.0", Method: "ping\x00"}, ErrNUL},
+		{&Message{JSONRPC: "2.0", Method: "ping", Params: json.RawMessage(`{"a":"\uD800"}`)}, ErrInvalidUTF8},
 	} {
 		wire, err := Encode(tc.m)
 		if wire != nil || !errors.Is(err, tc.want) {
@@ -181,6 +207,131 @@ func TestNewErrorResponse(t *testing.T) {
 	}
 }
 
+func TestDecodeValidSurrogates(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire string
+		want string
+	}{
+		{"valid surrogate pair value", `{"jsonrpc":"2.0","id":1,"result":"\uD83D\uDE00"}`, `{"id":1,"jsonrpc":"2.0","result":"😀"}`},
+		{"valid surrogate pair distinct keys", `{"jsonrpc":"2.0","id":1,"result":{"\uD83D\uDE00":1,"\uD83D\uDE01":2}}`, `{"id":1,"jsonrpc":"2.0","result":{"😀":1,"😁":2}}`},
+		{"escaped backslash before uD800", `{"jsonrpc":"2.0","id":1,"result":"\\uD800"}`, `{"id":1,"jsonrpc":"2.0","result":"\\uD800"}`},
+		{"non-surrogate boundary escapes", `{"jsonrpc":"2.0","id":1,"result":"\uD7FF\uE000"}`, "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":\"\uD7FF\uE000\"}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := Decode([]byte(tc.wire), DefaultLimits)
+			if err != nil {
+				t.Fatalf("Decode = %v; want nil", err)
+			}
+			got, err := Encode(m)
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("Encode = %s, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMessageClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		msg   *Message
+		req   bool
+		notif bool
+		resp  bool
+	}{
+		{"nil message", nil, false, false, false},
+		{"empty non-nil id with method", &Message{JSONRPC: "2.0", ID: json.RawMessage{}, Method: "ping"}, false, true, false},
+		{"nil id with method", &Message{JSONRPC: "2.0", Method: "ping"}, false, true, false},
+		{"null id with method", &Message{JSONRPC: "2.0", ID: json.RawMessage("null"), Method: "ping"}, true, false, false},
+		{"empty non-nil id with result", &Message{JSONRPC: "2.0", ID: json.RawMessage{}, Result: json.RawMessage("1")}, false, false, false},
+		{"empty non-nil result without error", &Message{JSONRPC: "2.0", ID: json.RawMessage("1"), Result: json.RawMessage{}}, false, false, false},
+		{"empty non-nil result with error", &Message{JSONRPC: "2.0", ID: json.RawMessage("1"), Result: json.RawMessage{}, Error: &Error{Code: -1, Message: "x"}}, false, false, true},
+		{"non-empty result and error", &Message{JSONRPC: "2.0", ID: json.RawMessage("1"), Result: json.RawMessage("null"), Error: &Error{Code: -1, Message: "x"}}, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.msg.IsRequest(); got != tc.req {
+				t.Errorf("IsRequest = %v; want %v", got, tc.req)
+			}
+			if got := tc.msg.IsNotification(); got != tc.notif {
+				t.Errorf("IsNotification = %v; want %v", got, tc.notif)
+			}
+			if got := tc.msg.IsResponse(); got != tc.resp {
+				t.Errorf("IsResponse = %v; want %v", got, tc.resp)
+			}
+		})
+	}
+}
+
+func TestDecodeDeeplyNested1MiB(t *testing.T) {
+	t.Run("nested arrays", func(t *testing.T) {
+		wire := strings.Repeat("[", 1<<19) + strings.Repeat("]", 1<<19)
+		if len(wire) != DefaultLimits.MaxBytes {
+			t.Fatalf("unexpected input length %d", len(wire))
+		}
+		m, err := Decode([]byte(wire), DefaultLimits)
+		if m != nil || !errors.Is(err, ErrTooDeep) {
+			t.Fatalf("Decode = %#v, %v; want nil, %v", m, err, ErrTooDeep)
+		}
+	})
+
+	t.Run("nested objects in params", func(t *testing.T) {
+		const prefix = `{"jsonrpc":"2.0","method":"ping","params":`
+		levels := (DefaultLimits.MaxBytes - len(prefix) - 2) / 6
+		var b strings.Builder
+		b.Grow(DefaultLimits.MaxBytes)
+		b.WriteString(prefix)
+		for i := 0; i < levels; i++ {
+			b.WriteString(`{"a":`)
+		}
+		b.WriteByte('0')
+		for i := 0; i < levels; i++ {
+			b.WriteByte('}')
+		}
+		b.WriteByte('}')
+		for b.Len() < DefaultLimits.MaxBytes {
+			b.WriteByte(' ')
+		}
+		m, err := Decode([]byte(b.String()), DefaultLimits)
+		if m != nil || !errors.Is(err, ErrTooDeep) {
+			t.Fatalf("Decode = %#v, %v; want nil, %v", m, err, ErrTooDeep)
+		}
+	})
+
+	t.Run("valid 1 MiB at max depth", func(t *testing.T) {
+		d := DefaultLimits.MaxDepth - 1
+		body := `{"jsonrpc":"2.0","id":1,"result":` + strings.Repeat("[", d) + "0" + strings.Repeat("]", d) + "}"
+		wire := body + strings.Repeat(" ", DefaultLimits.MaxBytes-len(body))
+		m, err := Decode([]byte(wire), DefaultLimits)
+		if err != nil || m == nil || !m.IsResponse() {
+			t.Fatalf("Decode = %#v, %v; want valid response", m, err)
+		}
+	})
+}
+
+func TestNegativeLimits(t *testing.T) {
+	const ping = `{"jsonrpc":"2.0","method":"ping"}`
+	for _, tc := range []struct {
+		name string
+		wire string
+		lim  Limits
+		want error
+	}{
+		{"negative max bytes", ping, Limits{MaxBytes: -1}, ErrTooLarge},
+		{"min int max bytes", ping, Limits{MaxBytes: math.MinInt}, ErrTooLarge},
+		{"negative max bytes empty", "", Limits{MaxBytes: -1}, ErrTooLarge},
+		{"negative max depth", ping, Limits{MaxDepth: -1}, ErrTooDeep},
+		{"min int max depth", ping, Limits{MaxDepth: math.MinInt}, ErrTooDeep},
+		{"both negative", ping, Limits{MaxBytes: -1, MaxDepth: -1}, ErrTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := Decode([]byte(tc.wire), tc.lim)
+			if m != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("Decode = %#v, %v; want nil, %v", m, err, tc.want)
+			}
+		})
+	}
+}
+
 func FuzzDecode(f *testing.F) {
 	for _, seed := range []string{
 		`{"jsonrpc":"2.0","id":"abc","method":"tools/call","params":{"q":"<&>"}}`,
@@ -188,6 +339,11 @@ func FuzzDecode(f *testing.F) {
 		`{"jsonrpc":"2.0","id":9007199254740993,"result":null}`,
 		`{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"denied"}}`,
 		`{"jsonrpc":"2.0","method":"ping","params":[{"x":1,"\u0078":2}]}`,
+		`{"jsonrpc":"2.0","id":1,"result":"\uD83D\uDE00"}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"😀":1,"\uD83D\uDE00":2}}`,
+		`{"jsonrpc":"2.0","id":1,"result":"\uD800"}`,
+		`{"jsonrpc":"2.0","id":1,"result":"\uDC00\uD800"}`,
+		`{"jsonrpc":"2.0","method":"ping\u0000"}`,
 		"\x00\xff", "}", "",
 	} {
 		f.Add([]byte(seed))

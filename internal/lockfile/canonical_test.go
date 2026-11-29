@@ -26,6 +26,11 @@ func TestCanonicalize(t *testing.T) {
 		{"escaped backslash", `"\\uD800"`, `"\\uD800"`},
 		{"replacement character", `"\uFFFD"`, `"�"`},
 		{"underflow", `-1e-999`, `0`},
+		{"negative zero", `-0`, `0`},
+		{"negative 1e21", `-1e21`, `-1e+21`},
+		{"negative 1e-7", `-1e-7`, `-1e-7`},
+		{"UTF-16 boundary order", `{"\ue000":4,"\udbff\udfff":3,"\ud800\udc00":2,"\ud7ff":1}`,
+			"{\"\ud7ff\":1,\"\U00010000\":2,\"\U0010ffff\":3,\"\ue000\":4}"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := Canonicalize([]byte(tc.input))

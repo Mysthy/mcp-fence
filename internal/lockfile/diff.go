@@ -8,7 +8,9 @@ import (
 )
 
 // Drift contains a lockfile field and its expected and observed values.
-// For the "tool" field, Tool is the tool name and an absent digest is empty.
+// For tool drifts (Field == "tool" or "server[<name>].tool"), Tool is the tool
+// name and an absent digest is empty. For missing or extra servers reported by
+// VerifyLock, Field is "server" and the absent side is empty.
 type Drift struct {
 	Field, Tool, Want, Got string
 }
@@ -40,6 +42,38 @@ func Verify(want, got ServerEntry) []Drift {
 	return diffs
 }
 
+// VerifyLock compares two locks, reporting missing and extra servers as well as
+// per-server field and tool drift. Nil locks and nil server maps are treated as
+// empty.
+func VerifyLock(want, got *Lock) []Drift {
+	var wantServers, gotServers map[string]ServerEntry
+	if want != nil {
+		wantServers = want.Servers
+	}
+	if got != nil {
+		gotServers = got.Servers
+	}
+	var diffs []Drift
+	for name, wantEntry := range wantServers {
+		gotEntry, ok := gotServers[name]
+		if !ok {
+			diffs = append(diffs, Drift{Field: "server", Want: name})
+			continue
+		}
+		for _, d := range Verify(wantEntry, gotEntry) {
+			d.Field = fmt.Sprintf("server[%q].%s", name, d.Field)
+			diffs = append(diffs, d)
+		}
+	}
+	for name := range gotServers {
+		if _, ok := wantServers[name]; !ok {
+			diffs = append(diffs, Drift{Field: "server", Got: name})
+		}
+	}
+	slices.SortFunc(diffs, compareDrift)
+	return diffs
+}
+
 func compareDrift(a, b Drift) int {
 	return cmp.Or(cmp.Compare(a.Field, b.Field), cmp.Compare(a.Tool, b.Tool),
 		cmp.Compare(a.Want, b.Want), cmp.Compare(a.Got, b.Got))
@@ -54,16 +88,21 @@ func FormatDiff(diffs []Drift) string {
 		if i > 0 {
 			out.WriteByte('\n')
 		}
-		if d.Field == "tool" {
+		switch {
+		case d.Field == "server" && d.Want == "" && d.Got != "":
+			fmt.Fprintf(&out, "server %q added", d.Got)
+		case d.Field == "server" && d.Got == "" && d.Want != "":
+			fmt.Fprintf(&out, "server %q removed", d.Want)
+		case d.Field == "tool" || d.Tool != "":
 			switch {
 			case d.Want == "":
-				fmt.Fprintf(&out, "tool %q added: %q", d.Tool, d.Got)
+				fmt.Fprintf(&out, "%s %q added: %q", d.Field, d.Tool, d.Got)
 			case d.Got == "":
-				fmt.Fprintf(&out, "tool %q removed: %q", d.Tool, d.Want)
+				fmt.Fprintf(&out, "%s %q removed: %q", d.Field, d.Tool, d.Want)
 			default:
-				fmt.Fprintf(&out, "tool %q changed: %q -> %q", d.Tool, d.Want, d.Got)
+				fmt.Fprintf(&out, "%s %q changed: %q -> %q", d.Field, d.Tool, d.Want, d.Got)
 			}
-		} else {
+		default:
 			fmt.Fprintf(&out, "%s: %q -> %q", d.Field, d.Want, d.Got)
 		}
 	}

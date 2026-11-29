@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -30,6 +31,41 @@ func TestHashFile(t *testing.T) {
 				}
 			} else if err != nil || got != tc.want {
 				t.Fatalf("got %q, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+	t.Run("uncleaned path", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "entrypoint")
+		if err := os.WriteFile(path, []byte("abc"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sep := string(filepath.Separator)
+		got, err := HashFile(dir + sep + "." + sep + "entrypoint")
+		const want = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+		if err != nil || got != want {
+			t.Fatalf("got %q, %v; want %s", got, err, want)
+		}
+	})
+}
+
+func TestHashFileInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"empty path", ""},
+		{"directory", t.TempDir()},
+		{"NUL", "NUL"},
+	}
+	if runtime.GOOS != "windows" {
+		cases = append(cases, struct{ name, path string }{"dev null", "/dev/null"})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := HashFile(tc.path)
+			if got != "" || !errors.Is(err, ErrHashFile) {
+				t.Fatalf("HashFile(%q) = %q, %v; want empty and ErrHashFile", tc.path, got, err)
 			}
 		})
 	}

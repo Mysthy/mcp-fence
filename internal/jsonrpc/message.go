@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -54,15 +55,15 @@ type Error struct {
 }
 
 func (m *Message) IsRequest() bool {
-	return m != nil && m.Method != "" && m.ID != nil
+	return m != nil && m.Method != "" && len(m.ID) > 0
 }
 
 func (m *Message) IsNotification() bool {
-	return m != nil && m.Method != "" && m.ID == nil
+	return m != nil && m.Method != "" && len(m.ID) == 0
 }
 
 func (m *Message) IsResponse() bool {
-	return m != nil && m.Method == "" && m.ID != nil && ((m.Result != nil) != (m.Error != nil))
+	return m != nil && m.Method == "" && len(m.ID) > 0 && ((len(m.Result) > 0) != (m.Error != nil))
 }
 
 // NewErrorResponse uses a null ID when the original request ID is unknown.
@@ -85,6 +86,9 @@ func Decode(line []byte, lim Limits) (*Message, error) {
 	}
 	if bytes.IndexByte(line, 0) >= 0 {
 		return nil, ErrNUL
+	}
+	if err := checkSurrogates(line); err != nil {
+		return nil, err
 	}
 	if err := checkTokens(line, lim.MaxDepth); err != nil {
 		return nil, err
@@ -110,6 +114,9 @@ func Decode(line []byte, lim Limits) (*Message, error) {
 	if method, ok := fields["method"]; ok {
 		if json.Unmarshal(method, &m.Method) != nil || m.Method == "" {
 			return nil, fmt.Errorf("%w: invalid method", ErrMalformed)
+		}
+		if strings.IndexByte(m.Method, 0) >= 0 {
+			return nil, ErrNUL
 		}
 		if m.Result != nil || fields["error"] != nil {
 			return nil, fmt.Errorf("%w: response member on request", ErrMalformed)
@@ -138,6 +145,78 @@ func Decode(line []byte, lim Limits) (*Message, error) {
 		m.Error = e
 	}
 	return m, nil
+}
+
+// checkSurrogates scans JSON string literals and rejects lone or misordered
+// UTF-16 surrogate escapes (\uD800-\uDFFF) before encoding/json can coerce them
+// to U+FFFD. Malformed escapes are left for checkTokens to report ErrMalformed.
+func checkSurrogates(line []byte) error {
+outer:
+	for i := 0; i < len(line); i++ {
+		if line[i] != '"' {
+			continue
+		}
+		for i++; i < len(line); i++ {
+			switch line[i] {
+			case '"':
+				continue outer
+			case '\\':
+				i++
+				if i >= len(line) {
+					return nil
+				}
+				if line[i] != 'u' {
+					continue
+				}
+				r, ok := parseHex4(line[i+1:])
+				if !ok {
+					return nil
+				}
+				i += 4
+				if r >= 0xDC00 && r <= 0xDFFF {
+					return ErrInvalidUTF8
+				}
+				if r >= 0xD800 && r <= 0xDBFF {
+					if i+2 >= len(line) || line[i+1] != '\\' || line[i+2] != 'u' {
+						return ErrInvalidUTF8
+					}
+					r2, ok := parseHex4(line[i+3:])
+					if !ok {
+						return nil
+					}
+					if r2 < 0xDC00 || r2 > 0xDFFF {
+						return ErrInvalidUTF8
+					}
+					i += 6
+				}
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+func parseHex4(b []byte) (rune, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var v rune
+	for j := 0; j < 4; j++ {
+		c := b[j]
+		var d rune
+		switch {
+		case c >= '0' && c <= '9':
+			d = rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = v<<4 | d
+	}
+	return v, true
 }
 
 // checkTokens tracks keys per open object, including objects in arrays and

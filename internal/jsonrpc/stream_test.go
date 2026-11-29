@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"strconv"
 	"strings"
@@ -33,8 +34,9 @@ func TestReader(t *testing.T) {
 		{"multiple frames", ping + "\n" + pong + "\r\n" + ping, len(ping), []read{{"ping", nil}, {"pong", nil}, {"ping", nil}}},
 		{"blank line", "\n" + pong + "\n", len(pong), []read{{"", ErrMalformed}, {"pong", nil}}},
 		{"invalid frame", "{\n" + ping + "\n", 0, []read{{"", ErrMalformed}, {"ping", nil}}},
-		{"oversized then valid", large + "\n" + ping + "\n", len(ping), []read{{"", ErrTooLarge}, {"ping", nil}}},
-		{"oversized at EOF", large, len(ping), []read{{"", ErrTooLarge}}},
+		{"oversized within drain then valid", strings.Repeat(" ", 10000) + "\n" + ping + "\n", 8192, []read{{"", ErrTooLarge}, {"ping", nil}}},
+		{"oversized multi-chunk within drain", strings.Repeat(" ", 14000) + "\n" + ping + "\n", 8192, []read{{"", ErrTooLarge}, {"ping", nil}}},
+		{"oversized at EOF within drain", strings.Repeat(" ", len(ping)+10), len(ping), []read{{"", ErrTooLarge}}},
 		{"large within limit", large + "\n", len(large), []read{{"ping", nil}}},
 		{"split CRLF at limit", padded + "\r\n", len(padded), []read{{"ping", nil}}},
 		{"CR without LF counts", padded + "\r", len(padded), []read{{"", ErrTooLarge}}},
@@ -56,6 +58,113 @@ func TestReader(t *testing.T) {
 			}
 		})
 	}
+}
+
+type countingRepeatReader struct {
+	b     byte
+	bytes int
+}
+
+func (r *countingRepeatReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = r.b
+	}
+	r.bytes += len(p)
+	return len(p), nil
+}
+
+func TestReaderOversizedBoundedAndSticky(t *testing.T) {
+	const ping = `{"jsonrpc":"2.0","method":"ping"}`
+	large := strings.Repeat(" ", 70000) + ping
+
+	t.Run("beyond drain bound latches sticky error", func(t *testing.T) {
+		r := NewReader(strings.NewReader(large+"\n"+ping+"\n"), Limits{MaxBytes: len(ping)})
+		if m, err := r.Read(); m != nil || !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("first Read = %#v, %v; want nil, %v", m, err, ErrTooLarge)
+		}
+		if m, err := r.Read(); m != nil || !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("second Read = %#v, %v; want sticky %v", m, err, ErrTooLarge)
+		}
+	})
+
+	t.Run("beyond drain bound at EOF latches sticky error", func(t *testing.T) {
+		r := NewReader(strings.NewReader(large), Limits{MaxBytes: len(ping)})
+		if m, err := r.Read(); m != nil || !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("first Read = %#v, %v; want nil, %v", m, err, ErrTooLarge)
+		}
+		if m, err := r.Read(); m != nil || !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("second Read = %#v, %v; want sticky %v", m, err, ErrTooLarge)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		lim       Limits
+		maxBudget int
+	}{
+		{"newline-less small limit", Limits{MaxBytes: 64}, 64 + 64 + 8192},
+		{"newline-less default limit", DefaultLimits, DefaultLimits.MaxBytes + maxOversizeDrain + 8192},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &countingRepeatReader{b: 'a'}
+			r := NewReader(src, tc.lim)
+			if m, err := r.Read(); m != nil || !errors.Is(err, ErrTooLarge) {
+				t.Fatalf("first Read = %#v, %v; want nil, %v", m, err, ErrTooLarge)
+			}
+			if src.bytes > tc.maxBudget {
+				t.Fatalf("unbounded drain: read %d bytes; want <= %d", src.bytes, tc.maxBudget)
+			}
+			afterFirst := src.bytes
+			if m, err := r.Read(); m != nil || !errors.Is(err, ErrTooLarge) {
+				t.Fatalf("second Read = %#v, %v; want sticky %v", m, err, ErrTooLarge)
+			}
+			if src.bytes != afterFirst {
+				t.Fatalf("sticky reader kept reading: %d -> %d bytes", afterFirst, src.bytes)
+			}
+		})
+	}
+}
+
+func TestReaderNegativeLimits(t *testing.T) {
+	const ping = `{"jsonrpc":"2.0","method":"ping"}`
+	for _, tc := range []struct {
+		name string
+		wire string
+		lim  Limits
+		want error
+	}{
+		{"negative max bytes", ping + "\n", Limits{MaxBytes: -1}, ErrTooLarge},
+		{"negative max bytes empty line", "\n", Limits{MaxBytes: -1}, ErrTooLarge},
+		{"negative max bytes empty stream", "", Limits{MaxBytes: -1}, io.EOF},
+		{"min int max bytes", ping + "\n", Limits{MaxBytes: math.MinInt}, ErrTooLarge},
+		{"negative max depth", ping + "\n", Limits{MaxDepth: -1}, ErrTooDeep},
+		{"min int max depth", ping + "\n", Limits{MaxDepth: math.MinInt}, ErrTooDeep},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewReader(strings.NewReader(tc.wire), tc.lim)
+			if m, err := r.Read(); m != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("Read = %#v, %v; want nil, %v", m, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("negative max bytes newline-less bounded", func(t *testing.T) {
+		src := &countingRepeatReader{b: 'a'}
+		r := NewReader(src, Limits{MaxBytes: -1})
+		if m, err := r.Read(); m != nil || !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("first Read = %#v, %v; want nil, %v", m, err, ErrTooLarge)
+		}
+		if src.bytes > 8192 {
+			t.Fatalf("read %d bytes; want <= 8192", src.bytes)
+		}
+		afterFirst := src.bytes
+		if m, err := r.Read(); m != nil || !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("second Read = %#v, %v; want sticky %v", m, err, ErrTooLarge)
+		}
+		if src.bytes != afterFirst {
+			t.Fatalf("sticky reader kept reading: %d -> %d bytes", afterFirst, src.bytes)
+		}
+	})
 }
 
 func TestReaderIOError(t *testing.T) {
@@ -109,14 +218,12 @@ func TestConcurrentWriter(t *testing.T) {
 	for _, count := range []int{2, 64} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			var buf bytes.Buffer
-			var mu sync.Mutex
-			// A destination that yields mid-write makes frame interleaving
-			// observable even without the race detector.
+			// No inner mutex: Writer must serialize all calls to dst.Write.
+			// Yielding mid-write makes both data races (-race) and frame
+			// interleaving observable if synchronization breaks.
 			w := NewWriter(writeFunc(func(p []byte) (int, error) {
 				for _, b := range p {
-					mu.Lock()
 					buf.WriteByte(b)
-					mu.Unlock()
 					runtime.Gosched()
 				}
 				return len(p), nil
@@ -155,4 +262,109 @@ func TestConcurrentWriter(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWriterPartialWritePoisoning(t *testing.T) {
+	ping := &Message{JSONRPC: "2.0", Method: "ping"}
+	pong := &Message{JSONRPC: "2.0", Method: "pong"}
+	failure := errors.New("broken pipe")
+
+	t.Run("short write without error poisons", func(t *testing.T) {
+		var buf bytes.Buffer
+		calls := 0
+		w := NewWriter(writeFunc(func(p []byte) (int, error) {
+			calls++
+			n := len(p) / 2
+			buf.Write(p[:n])
+			return n, nil
+		}))
+		if err := w.Write(ping); !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("first Write = %v; want %v", err, io.ErrShortWrite)
+		}
+		truncated := buf.Len()
+		if calls != 1 || truncated == 0 {
+			t.Fatalf("after partial write: calls=%d len=%d", calls, truncated)
+		}
+		if err := w.Write(pong); !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("second Write = %v; want %v", err, io.ErrShortWrite)
+		}
+		if calls != 1 || buf.Len() != truncated {
+			t.Fatalf("poisoned writer wrote again: calls=%d len=%d (want 1, %d)", calls, buf.Len(), truncated)
+		}
+	})
+
+	t.Run("partial write with error poisons", func(t *testing.T) {
+		var buf bytes.Buffer
+		calls := 0
+		w := NewWriter(writeFunc(func(p []byte) (int, error) {
+			calls++
+			buf.Write(p[:5])
+			return 5, failure
+		}))
+		if err := w.Write(ping); !errors.Is(err, failure) {
+			t.Fatalf("first Write = %v; want %v", err, failure)
+		}
+		if err := w.Write(pong); !errors.Is(err, failure) {
+			t.Fatalf("second Write = %v; want %v", err, failure)
+		}
+		if calls != 1 || buf.Len() != 5 {
+			t.Fatalf("poisoned writer spliced onto truncated frame: calls=%d len=%d", calls, buf.Len())
+		}
+	})
+
+	t.Run("zero byte error does not poison", func(t *testing.T) {
+		var buf bytes.Buffer
+		calls := 0
+		w := NewWriter(writeFunc(func(p []byte) (int, error) {
+			calls++
+			if calls == 1 {
+				return 0, failure
+			}
+			return buf.Write(p)
+		}))
+		if err := w.Write(ping); !errors.Is(err, failure) {
+			t.Fatalf("first Write = %v; want %v", err, failure)
+		}
+		if err := w.Write(pong); err != nil {
+			t.Fatalf("second Write = %v; want nil", err)
+		}
+		if buf.String() != `{"jsonrpc":"2.0","method":"pong"}`+"\n" {
+			t.Fatalf("unexpected wire frame %q", buf.Bytes())
+		}
+	})
+
+	t.Run("concurrent writes after partial write fail closed", func(t *testing.T) {
+		var buf bytes.Buffer
+		calls := 0
+		w := NewWriter(writeFunc(func(p []byte) (int, error) {
+			calls++
+			if calls == 1 {
+				buf.Write(p[:5])
+				return 5, failure
+			}
+			return buf.Write(p)
+		}))
+		const workers = 16
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		errs := make([]error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				errs[i] = w.Write(&Message{JSONRPC: "2.0", Method: fmt.Sprintf("ping-%d", i)})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if calls != 1 || buf.Len() != 5 {
+			t.Fatalf("concurrent write spliced after partial write: calls=%d len=%d", calls, buf.Len())
+		}
+		for i, err := range errs {
+			if !errors.Is(err, failure) {
+				t.Errorf("worker %d: err = %v; want %v", i, err, failure)
+			}
+		}
+	})
 }

@@ -14,7 +14,7 @@ func TestSaveLoad(t *testing.T) {
 		Name: "s<&>", EntrypointSHA256: "ep", DepsLockSHA256: "deps", ToolsSHA256: "all",
 		Tools: map[string]string{"\ufb33": "bmp", "😀": "astral"},
 	}
-	const canonical = `{"servers":{"s":{"deps_lock_sha256":"deps","entrypoint_sha256":"ep","name":"s<&>","tools":{"😀":"astral","דּ":"bmp"},"tools_sha256":"all"}},"version":1}`
+	const canonical = `{"servers":{"s<&>":{"deps_lock_sha256":"deps","entrypoint_sha256":"ep","name":"s<&>","tools":{"😀":"astral","דּ":"bmp"},"tools_sha256":"all"}},"version":1}`
 	for _, tc := range []struct {
 		name     string
 		lock     *Lock
@@ -22,8 +22,8 @@ func TestSaveLoad(t *testing.T) {
 		want     string
 	}{
 		{"empty", &Lock{1, map[string]ServerEntry{}}, false, `{"servers":{},"version":1}`},
-		{"create", &Lock{1, map[string]ServerEntry{"s": entry}}, false, canonical},
-		{"replace", &Lock{1, map[string]ServerEntry{"s": entry}}, true, canonical},
+		{"create", &Lock{1, map[string]ServerEntry{"s<&>": entry}}, false, canonical},
+		{"replace", &Lock{1, map[string]ServerEntry{"s<&>": entry}}, true, canonical},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "mcp.lock.json")
@@ -43,7 +43,8 @@ func TestSaveLoad(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Windows exposes the read-only bit, not POSIX owner/group modes.
+			// Windows/NTFS ignores 0600 and inherits the parent directory ACL;
+			// the lockfile stores integrity hashes rather than secrets.
 			if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 				t.Errorf("mode = %o, want 0600", info.Mode().Perm())
 			}
@@ -52,6 +53,46 @@ func TestSaveLoad(t *testing.T) {
 				t.Fatalf("loaded %#v, %v; want %#v", got, err, tc.lock)
 			}
 		})
+	}
+}
+
+func TestSaveReplaceReadOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.lock.json")
+	if err := os.WriteFile(path, []byte("old contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0600) })
+
+	lock := &Lock{
+		Version: 1,
+		Servers: map[string]ServerEntry{
+			"s": {Name: "s", EntrypointSHA256: "ep", Tools: map[string]string{"t": "h"}},
+		},
+	}
+	if err := lock.Save(path); err != nil {
+		t.Fatalf("Save over read-only file failed: %v", err)
+	}
+	const want = `{"servers":{"s":{"deps_lock_sha256":"","entrypoint_sha256":"ep","name":"s","tools":{"t":"h"},"tools_sha256":""}},"version":1}`
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != want {
+		t.Fatalf("disk bytes: got %q, %v; want %q", data, err, want)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Errorf("mode = %o, want 0600", info.Mode().Perm())
+	}
+	if info.Mode().Perm()&0200 == 0 {
+		t.Errorf("replaced file is still read-only: mode = %o", info.Mode().Perm())
+	}
+	got, err := Load(path)
+	if err != nil || !reflect.DeepEqual(lock, got) {
+		t.Fatalf("loaded %#v, %v; want %#v", got, err, lock)
 	}
 }
 
@@ -67,7 +108,13 @@ func TestLoadInvalid(t *testing.T) {
 		{"duplicate key", `{"version":1,"servers":{},"servers":{}}`},
 		{"case alias", `{"version":1,"servers":{},"Servers":{}}`},
 		{"null entry", `{"version":1,"servers":{"a":null}}`},
-		{"wrong digest type", `{"version":1,"servers":{"a":{"tools":{"t":null}}}}`},
+		{"wrong digest type", `{"version":1,"servers":{"a":{"name":"a","tools":{"t":null}}}}`},
+		{"empty server key", `{"version":1,"servers":{"":{"name":""}}}`},
+		{"missing entry name", `{"version":1,"servers":{"a":{}}}`},
+		{"empty entry name", `{"version":1,"servers":{"a":{"name":""}}}`},
+		{"mismatched entry name", `{"version":1,"servers":{"a":{"name":"b"}}}`},
+		{"empty tool name", `{"version":1,"servers":{"a":{"name":"a","tools":{"":"h"}}}}`},
+		{"empty tool digest", `{"version":1,"servers":{"a":{"name":"a","tools":{"t":""}}}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "lock.json")
@@ -91,8 +138,15 @@ func TestSaveFailure(t *testing.T) {
 	}{
 		{"nil lock", nil},
 		{"bad version", &Lock{2, map[string]ServerEntry{}}},
-		{"invalid name", &Lock{1, map[string]ServerEntry{"\xff": {}}}},
-		{"invalid digest", &Lock{1, map[string]ServerEntry{"s": {Tools: map[string]string{"t": "\xff"}}}}},
+		{"nil servers", &Lock{1, nil}},
+		{"empty server key", &Lock{1, map[string]ServerEntry{"": {Name: ""}}}},
+		{"empty entry name", &Lock{1, map[string]ServerEntry{"s": {}}}},
+		{"mismatched entry name", &Lock{1, map[string]ServerEntry{"s": {Name: "other"}}}},
+		{"empty tool name", &Lock{1, map[string]ServerEntry{"s": {Name: "s", Tools: map[string]string{"": "h"}}}}},
+		{"empty tool digest", &Lock{1, map[string]ServerEntry{"s": {Name: "s", Tools: map[string]string{"t": ""}}}}},
+		{"invalid name", &Lock{1, map[string]ServerEntry{"\xff": {Name: "\xff"}}}},
+		{"invalid tool name", &Lock{1, map[string]ServerEntry{"s": {Name: "s", Tools: map[string]string{"\xff": "h"}}}}},
+		{"invalid digest", &Lock{1, map[string]ServerEntry{"s": {Name: "s", Tools: map[string]string{"t": "\xff"}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "lock.json")
@@ -107,4 +161,10 @@ func TestSaveFailure(t *testing.T) {
 			}
 		})
 	}
+	t.Run("empty path", func(t *testing.T) {
+		lock := &Lock{Version: 1, Servers: map[string]ServerEntry{}}
+		if err := lock.Save(""); !errors.Is(err, ErrLockfile) {
+			t.Fatalf("got %v, want ErrLockfile", err)
+		}
+	})
 }

@@ -1,11 +1,13 @@
 package lockfile
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"unicode/utf8"
 )
 
@@ -54,9 +56,39 @@ func Load(path string) (*Lock, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := validateEntry(name, entry); err != nil {
+			return nil, err
+		}
 		lock.Servers[name] = entry
 	}
 	return lock, nil
+}
+
+func validateEntry(key string, entry ServerEntry) error {
+	if key == "" || entry.Name == "" {
+		return fmt.Errorf("%w: empty server name", ErrLockfile)
+	}
+	if entry.Name != key {
+		return fmt.Errorf("%w: server entry name %q does not match key %q", ErrLockfile, entry.Name, key)
+	}
+	// Marshal would silently replace malformed Go strings (including map keys).
+	if !utf8.ValidString(key) || !utf8.ValidString(entry.Name) ||
+		!utf8.ValidString(entry.EntrypointSHA256) || !utf8.ValidString(entry.DepsLockSHA256) ||
+		!utf8.ValidString(entry.ToolsSHA256) {
+		return fmt.Errorf("%w: invalid Unicode in server entry", ErrLockfile)
+	}
+	for tool, digest := range entry.Tools {
+		if tool == "" {
+			return fmt.Errorf("%w: empty tool name", ErrLockfile)
+		}
+		if digest == "" {
+			return fmt.Errorf("%w: empty tool digest", ErrLockfile)
+		}
+		if !utf8.ValidString(tool) || !utf8.ValidString(digest) {
+			return fmt.Errorf("%w: invalid Unicode in tool entry", ErrLockfile)
+		}
+	}
+	return nil
 }
 
 func decodeEntry(value any) (ServerEntry, error) {
@@ -104,23 +136,22 @@ func decodeEntry(value any) (ServerEntry, error) {
 	return entry, nil
 }
 
-// Save writes canonical JSON via a private file in the destination directory.
-// Replacing the file also tightens permissions on a previously public lockfile.
+// Save writes canonical JSON atomically via a temporary file in the destination
+// directory and verifies the written bytes. The lockfile stores integrity data
+// (server names and SHA-256 digests), not secrets: on POSIX systems the file is
+// written with mode 0600 (tightening permissions when replacing an existing
+// file), while on Windows/NTFS POSIX mode bits are ignored and the file relies
+// on the parent directory's inherited ACL.
 func (l *Lock) Save(path string) error {
+	if path == "" {
+		return fmt.Errorf("%w: empty path", ErrLockfile)
+	}
 	if l == nil || l.Version != 1 || l.Servers == nil {
 		return fmt.Errorf("%w: expected version 1 and a servers map", ErrLockfile)
 	}
-	// Marshal would silently replace malformed Go strings (including map keys).
 	for name, entry := range l.Servers {
-		if !utf8.ValidString(name) || !utf8.ValidString(entry.Name) ||
-			!utf8.ValidString(entry.EntrypointSHA256) || !utf8.ValidString(entry.DepsLockSHA256) ||
-			!utf8.ValidString(entry.ToolsSHA256) {
-			return fmt.Errorf("%w: invalid Unicode in server entry", ErrLockfile)
-		}
-		for tool, digest := range entry.Tools {
-			if !utf8.ValidString(tool) || !utf8.ValidString(digest) {
-				return fmt.Errorf("%w: invalid Unicode in tool entry", ErrLockfile)
-			}
+		if err := validateEntry(name, entry); err != nil {
+			return err
 		}
 	}
 	data, err := json.Marshal(l)
@@ -131,13 +162,17 @@ func (l *Lock) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrLockfile, err)
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".mcp-lock-*")
+	clean := filepath.Clean(path)
+	f, err := os.CreateTemp(filepath.Dir(clean), ".mcp-lock-*")
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrLockfile, err)
 	}
-	defer os.Remove(f.Name())
+	tmpName := f.Name()
+	defer os.Remove(tmpName)
 	if err = f.Chmod(0600); err == nil {
-		_, err = f.Write(data)
+		if _, err = f.Write(data); err == nil {
+			err = f.Sync()
+		}
 	}
 	closeErr := f.Close()
 	if err != nil {
@@ -146,8 +181,27 @@ func (l *Lock) Save(path string) error {
 	if closeErr != nil {
 		return fmt.Errorf("%w: %w", ErrLockfile, closeErr)
 	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return fmt.Errorf("%w: %w", ErrLockfile, err)
+	if err := os.Rename(tmpName, clean); err != nil {
+		if runtime.GOOS == "windows" {
+			if info, statErr := os.Lstat(clean); statErr == nil && info.Mode().IsRegular() && info.Mode().Perm()&0200 == 0 {
+				if chmodErr := os.Chmod(clean, info.Mode().Perm()|0200); chmodErr == nil {
+					err = os.Rename(tmpName, clean)
+					if err != nil {
+						_ = os.Chmod(clean, info.Mode().Perm())
+					}
+				}
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrLockfile, err)
+		}
+	}
+	written, err := os.ReadFile(clean)
+	if err != nil {
+		return fmt.Errorf("%w: verify written lockfile: %w", ErrLockfile, err)
+	}
+	if !bytes.Equal(written, data) {
+		return fmt.Errorf("%w: written lockfile contents mismatch", ErrLockfile)
 	}
 	return nil
 }

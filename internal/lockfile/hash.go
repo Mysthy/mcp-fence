@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 var (
@@ -15,13 +16,31 @@ var (
 	ErrToolsList = errors.New("invalid tools/list result")
 )
 
-// HashFile computes the lowercase SHA-256 hex digest of the file's raw bytes.
+// HashFile computes the lowercase SHA-256 hex digest of a regular file's raw bytes.
 func HashFile(path string) (string, error) {
-	f, err := os.Open(path)
+	if path == "" {
+		return "", fmt.Errorf("%w: empty path", ErrHashFile)
+	}
+	clean := filepath.Clean(path)
+	info, err := os.Stat(clean)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrHashFile, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: not a regular file", ErrHashFile)
+	}
+	f, err := os.Open(clean)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrHashFile, err)
 	}
 	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrHashFile, err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: not a regular file", ErrHashFile)
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", fmt.Errorf("%w: %w", ErrHashFile, err)

@@ -3,7 +3,9 @@ package policy
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"maps"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -44,8 +46,20 @@ type PolicyConfig struct {
 	ToolOverrides  map[string]ToolOverride `json:"tool_overrides"`
 }
 
+type toolKey struct {
+	Server string
+	Tool   string
+}
+
+type allowedHostEntry struct {
+	host string
+	port string
+}
+
 type Engine struct {
-	cfg PolicyConfig
+	cfg          PolicyConfig
+	overrides    map[toolKey]ToolOverride
+	allowedHosts []allowedHostEntry
 }
 
 // New takes a snapshot of the broker's trusted policy.
@@ -55,7 +69,28 @@ func New(cfg PolicyConfig) *Engine {
 	cfg.ProtectedPaths = slices.Clone(cfg.ProtectedPaths)
 	cfg.EnvAllow = slices.Clone(cfg.EnvAllow)
 	cfg.ToolOverrides = maps.Clone(cfg.ToolOverrides)
-	return &Engine{cfg: cfg}
+
+	overrides := make(map[toolKey]ToolOverride, len(cfg.ToolOverrides))
+	for rawKey, override := range cfg.ToolOverrides {
+		server, tool, ok := strings.Cut(rawKey, "__")
+		if !ok || server == "" || tool == "" {
+			continue
+		}
+		overrides[toolKey{Server: server, Tool: tool}] = override
+	}
+
+	allowedHosts := make([]allowedHostEntry, 0, len(cfg.AllowedHosts))
+	for _, rawHost := range cfg.AllowedHosts {
+		if entry, ok := parseAllowedHost(rawHost); ok {
+			allowedHosts = append(allowedHosts, entry)
+		}
+	}
+
+	return &Engine{
+		cfg:          cfg,
+		overrides:    overrides,
+		allowedHosts: allowedHosts,
+	}
 }
 
 // Session belongs to one client. Its zero value is ready for use.
@@ -67,7 +102,7 @@ type Session struct {
 }
 
 func (e *Engine) role(c Call) Role {
-	if override, ok := e.cfg.ToolOverrides[c.Server+"__"+c.Tool]; ok {
+	if override, ok := e.overrides[toolKey{Server: c.Server, Tool: c.Tool}]; ok {
 		return override.Role
 	}
 	return c.Role
@@ -78,6 +113,15 @@ func deny(rule, reason string) Decision {
 }
 
 // CheckCall evaluates a call against the configured capabilities and session history.
+//
+// Calls that can introduce untrusted data (RoleUntrustedReader or openWorldHint:true)
+// pessimistically taint the session upon allow so pipelined sink calls cannot race ahead
+// of ObserveResult.
+//
+// Symlink TOCTOU limit: path validation runs in userspace before the child MCP server
+// opens the target. A concurrent writer able to swap a directory component (including a
+// non-existent parent created after CheckCall) for a symlink between validation and open
+// cannot be prevented purely in userspace; full mitigation requires OS sandboxing.
 func (e *Engine) CheckCall(s *Session, c Call) Decision {
 	if s == nil || c.Server == "" {
 		return deny("invalid_call", "session and server are required")
@@ -88,12 +132,8 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 	default:
 		return deny("invalid_role", "unknown configured role")
 	}
-	var hints struct {
-		Destructive bool  `json:"destructiveHint"`
-		OpenWorld   bool  `json:"openWorldHint"`
-		ReadOnly    *bool `json:"readOnlyHint"`
-	}
-	if len(c.Annotations) != 0 && json.Unmarshal(c.Annotations, &hints) != nil {
+	hints, ok := parseAnnotations(c.Annotations)
+	if !ok {
 		return deny("invalid_annotations", "malformed tool annotations")
 	}
 	args, ok := parseArgs(c.Args)
@@ -101,7 +141,8 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 		return deny("invalid_arguments", "expected an arguments object")
 	}
 	sink := role == RoleSink || hints.Destructive || hints.OpenWorld || (hints.ReadOnly != nil && !*hints.ReadOnly)
-	if d := s.checkFlow(c.Server, sink, args); !d.Allow {
+	untrusted := role == RoleUntrustedReader || hints.OpenWorld
+	if d := s.checkFlow(c.Server, sink, args, c.Args); !d.Allow {
 		return d
 	}
 	var targets argumentTargets
@@ -119,13 +160,34 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 			return deny("host_not_allowed", "URL requires an allowed host")
 		}
 	}
+	if untrusted {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if d := s.checkFlowLocked(c.Server, sink, args, c.Args); !d.Allow {
+			return d
+		}
+		if s.origins == nil {
+			s.origins = make(map[string]struct{})
+		}
+		s.origins[c.Server] = struct{}{}
+		return Decision{Allow: true}
+	}
+	if len(targets.paths) > 0 {
+		if d := s.checkFlow(c.Server, sink, args, c.Args); !d.Allow {
+			return d
+		}
+	}
 	return Decision{Allow: true}
 }
 
-func (s *Session) checkFlow(server string, sink bool, args map[string]any) Decision {
+func (s *Session) checkFlow(server string, sink bool, args map[string]any, rawArgs json.RawMessage) Decision {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.unreadable || s.secrets.inArgs(args) {
+	return s.checkFlowLocked(server, sink, args, rawArgs)
+}
+
+func (s *Session) checkFlowLocked(server string, sink bool, args map[string]any, rawArgs json.RawMessage) Decision {
+	if s.unreadable || s.secrets.inArgs(args, rawArgs) {
 		return deny("secret_egress", "sensitive data cannot be cleared for egress")
 	}
 	if sink {
@@ -138,16 +200,120 @@ func (s *Session) checkFlow(server string, sink bool, args map[string]any) Decis
 	return Decision{Allow: true}
 }
 
-func (e *Engine) allowedURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || strings.Contains(raw, `\`) {
+func parseAllowedHost(entry string) (allowedHostEntry, bool) {
+	if entry == "" || entry != strings.TrimSpace(entry) || strings.ContainsAny(entry, " \t\r\n/\\@%?#") {
+		return allowedHostEntry{}, false
+	}
+	var host, port string
+	if strings.HasPrefix(entry, "[") {
+		if strings.HasSuffix(entry, "]") {
+			host = entry[1 : len(entry)-1]
+		} else {
+			var err error
+			host, port, err = net.SplitHostPort(entry)
+			if err != nil || port == "" {
+				return allowedHostEntry{}, false
+			}
+		}
+	} else if strings.Count(entry, ":") == 1 {
+		var err error
+		host, port, err = net.SplitHostPort(entry)
+		if err != nil || port == "" {
+			return allowedHostEntry{}, false
+		}
+	} else {
+		host = entry
+	}
+	host = normalizeHost(host)
+	if !isValidNormalizedHost(host) {
+		return allowedHostEntry{}, false
+	}
+	if port != "" && !isValidPort(port) {
+		return allowedHostEntry{}, false
+	}
+	return allowedHostEntry{host: host, port: port}, true
+}
+
+func normalizeHost(h string) string {
+	h = strings.Map(lowerASCII, h)
+	return strings.TrimSuffix(h, ".")
+}
+
+func isValidNormalizedHost(h string) bool {
+	return h != "" && !strings.HasPrefix(h, ".") && !strings.HasSuffix(h, ".") && !strings.Contains(h, "..")
+}
+
+func isValidPort(p string) bool {
+	if p == "" || len(p) > 5 || p[0] == '0' {
 		return false
 	}
-	hostname := strings.Map(lowerASCII, u.Hostname())
-	authority := strings.Map(lowerASCII, u.Host)
-	for _, host := range e.cfg.AllowedHosts {
-		host = strings.Map(lowerASCII, host)
-		if host == hostname || host == authority {
+	n := 0
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+		n = n*10 + int(p[i]-'0')
+	}
+	return n >= 1 && n <= 65535
+}
+
+func (e *Engine) allowedURL(raw string) bool {
+	if raw == "" || raw != strings.TrimSpace(raw) || strings.Contains(raw, `\`) {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.User != nil {
+		return false
+	}
+	scheme := strings.Map(lowerASCII, u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	prefix := scheme + "://"
+	if len(raw) <= len(prefix) || strings.Map(lowerASCII, raw[:len(prefix)]) != prefix {
+		return false
+	}
+	rest := raw[len(prefix):]
+	rawAuthority := rest
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		rawAuthority = rest[:idx]
+	}
+	if rawAuthority == "" || rawAuthority != u.Host {
+		return false
+	}
+	if strings.ContainsAny(rawAuthority, "%@ \t\r\n\\") || strings.HasSuffix(rawAuthority, ":") {
+		return false
+	}
+	rawPort := u.Port()
+	if rawPort != "" && !isValidPort(rawPort) {
+		return false
+	}
+	defaultPort := "80"
+	if scheme == "https" {
+		defaultPort = "443"
+	}
+	effectivePort := rawPort
+	if effectivePort == "" {
+		effectivePort = defaultPort
+	}
+	host := normalizeHost(u.Hostname())
+	if !isValidNormalizedHost(host) {
+		return false
+	}
+	for _, allowed := range e.allowedHosts {
+		if host != allowed.host {
+			continue
+		}
+		if allowed.port == "" {
+			if effectivePort == defaultPort {
+				return true
+			}
+		} else if effectivePort == allowed.port {
 			return true
 		}
 	}
@@ -168,15 +334,17 @@ func (e *Engine) ObserveResult(s *Session, c Call, result json.RawMessage) {
 		return
 	}
 	role := e.role(c)
+	hints, hintsOK := parseAnnotations(c.Annotations)
+	untrusted := role == RoleUntrustedReader || !hintsOK || hints.OpenWorld
 	sensitive := role == RoleSensitiveReader || e.readsProtected(c.Args)
-	if !sensitive && role != RoleUntrustedReader {
+	if !sensitive && !untrusted {
 		return
 	}
 	var values any
 	readable := !sensitive || decode(result, &values)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if role == RoleUntrustedReader {
+	if untrusted {
 		if s.origins == nil {
 			s.origins = make(map[string]struct{})
 		}
@@ -187,20 +355,128 @@ func (e *Engine) ObserveResult(s *Session, c Call, result json.RawMessage) {
 			s.unreadable = true
 			return
 		}
-		if s.secrets == nil {
-			s.secrets = make(secretSet)
-		}
 		s.secrets.observe(values)
 	}
 }
 
-func decode(raw json.RawMessage, dest any) bool {
+const maxJSONDepth = 64
+
+type toolAnnotations struct {
+	Destructive bool
+	OpenWorld   bool
+	ReadOnly    *bool
+}
+
+func parseAnnotations(raw json.RawMessage) (toolAnnotations, bool) {
+	if len(raw) == 0 {
+		return toolAnnotations{}, true
+	}
+	if !hasNoDuplicateKeys(raw) {
+		return toolAnnotations{}, false
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return toolAnnotations{}, true
+	}
+	var obj map[string]any
+	if !decodeValidated(raw, &obj) || obj == nil {
+		return toolAnnotations{}, false
+	}
+	var hints toolAnnotations
+	if v, ok := obj["destructiveHint"]; ok && v != nil {
+		b, ok := v.(bool)
+		if !ok {
+			return toolAnnotations{}, false
+		}
+		hints.Destructive = b
+	}
+	if v, ok := obj["openWorldHint"]; ok && v != nil {
+		b, ok := v.(bool)
+		if !ok {
+			return toolAnnotations{}, false
+		}
+		hints.OpenWorld = b
+	}
+	if v, ok := obj["readOnlyHint"]; ok && v != nil {
+		b, ok := v.(bool)
+		if !ok {
+			return toolAnnotations{}, false
+		}
+		hints.ReadOnly = &b
+	}
+	return hints, true
+}
+
+func hasNoDuplicateKeys(raw []byte) bool {
 	if !utf8.Valid(raw) || !json.Valid(raw) {
 		return false
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !checkJSONValue(dec, 0) {
+		return false
+	}
+	_, err := dec.Token()
+	return err == io.EOF
+}
+
+func checkJSONValue(dec *json.Decoder, depth int) bool {
+	if depth > maxJSONDepth {
+		return false
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return true
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return false
+			}
+			if _, dup := seen[key]; dup {
+				return false
+			}
+			seen[key] = struct{}{}
+			if !checkJSONValue(dec, depth+1) {
+				return false
+			}
+		}
+		end, err := dec.Token()
+		return err == nil && end == json.Delim('}')
+	case '[':
+		for dec.More() {
+			if !checkJSONValue(dec, depth+1) {
+				return false
+			}
+		}
+		end, err := dec.Token()
+		return err == nil && end == json.Delim(']')
+	default:
+		return false
+	}
+}
+
+func decodeValidated(raw json.RawMessage, dest any) bool {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	return decoder.Decode(dest) == nil
+}
+
+func decode(raw json.RawMessage, dest any) bool {
+	if !hasNoDuplicateKeys(raw) {
+		return false
+	}
+	return decodeValidated(raw, dest)
 }
 
 func parseArgs(raw json.RawMessage) (map[string]any, bool) {
@@ -285,6 +561,34 @@ func fieldKind(name string) string {
 }
 
 func looksLikeURL(s string) bool {
-	scheme, _, ok := strings.Cut(s, "://")
-	return ok && scheme != "" && !strings.ContainsAny(scheme, " \t\n\r/\\")
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	if scheme, _, ok := strings.Cut(trimmed, "://"); ok && isScheme(scheme) {
+		return true
+	}
+	if scheme, rest, ok := strings.Cut(trimmed, ":"); ok && (strings.HasPrefix(rest, `\`) || strings.HasPrefix(rest, "/")) {
+		switch strings.Map(lowerASCII, scheme) {
+		case "http", "https", "file", "gopher", "ftp", "ws", "wss":
+			return true
+		}
+	}
+	return false
+}
+
+func isScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+		} else if !isAlpha && !isDigit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
 }

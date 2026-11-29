@@ -28,7 +28,7 @@ Read docs/PLAN.md (section "Итоговый план") for the product. This fi
 
 ## internal/config
 - JSON file `servers.json`: `{ "servers": [ { "name", "command", "args", "env_allow": [], "role": "trusted|untrusted_reader|sink|sensitive_reader", "entrypoint", "deps_lock" } ], "policy": { "fs_roots": [], "allowed_hosts": [], "protected_paths": [], "env_allow": [] , "tool_overrides": { "<server>__<tool>": { "role": "..." } } } }`.
-- `type Config`, `Load(path) (*Config, error)`, `Validate() error` (unique names matching `^[a-z0-9_-]{1,32}$`, command required, known roles).
+- `type Config`, `Load(path) (*Config, error)`, `Validate() error` (unique names matching `^[a-z0-9_-]{1,32}$` and not containing `"__"`, command required, known roles).
 - `func FilterEnv(environ []string, allow []string) []string`: keep only allowlisted names (case-insensitive on Windows), always keep `PATH, SYSTEMROOT, TEMP, TMP, HOME, USERPROFILE`; always drop `AWS_*`, `GITHUB_TOKEN`, `*_TOKEN`, `*_SECRET`, `*_KEY` unless explicitly allowlisted by exact name.
 
 ## internal/policy
@@ -43,7 +43,7 @@ Read docs/PLAN.md (section "Итоговый план") for the product. This fi
 
 ## internal/audit
 - `type Event struct { Time time.Time; RPCID string; Server, Tool, Method, Decision, Rule, Reason string; ArgsSHA string }`.
-- `type Logger` (`New(io.Writer)`), `Log(Event)` writes one JSON line; goroutine-safe.
+- `type Logger` (`New(io.Writer)`), `Log(Event)` (drops caller-supplied `ArgsSHA`) and `LogWithArgs(Event, []byte)` (always hashes args via `Fingerprint`) write one JSON line; goroutine-safe.
 - `type Counters` with atomic `Processed, Allowed, Blocked, Skipped`; `Snapshot()`; `Summary() string`.
 - `func Fingerprint(b []byte) string` = first 16 hex of sha256.
 

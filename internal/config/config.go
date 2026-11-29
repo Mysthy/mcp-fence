@@ -1,18 +1,31 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	maxConfigBytes = 1 << 20 // 1 MiB
+	maxJSONDepth   = 64
 )
 
 var (
 	ErrInvalidConfig = errors.New("invalid server configuration")
 	serverName       = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+	envVarName       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
 type Config struct {
@@ -50,7 +63,21 @@ func Load(path string) (*Config, error) {
 	}
 	defer f.Close()
 
-	dec := json.NewDecoder(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read server configuration: %w", err)
+	}
+	if len(data) > maxConfigBytes {
+		return nil, fmt.Errorf("%w: configuration exceeds %d bytes", ErrInvalidConfig, maxConfigBytes)
+	}
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("%w: configuration must be valid UTF-8", ErrInvalidConfig)
+	}
+	if err := checkJSON(data); err != nil {
+		return nil, err
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var cfg Config
 	if err := dec.Decode(&cfg); err != nil {
@@ -66,30 +93,76 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-// Validate checks server identities, executable names and configured roles.
+// Validate checks server identities, executable inputs, policy targets, and configured roles.
 func (c *Config) Validate() error {
 	if c == nil || c.Servers == nil {
 		return fmt.Errorf("%w: servers must be an array", ErrInvalidConfig)
 	}
 	names := make(map[string]bool, len(c.Servers))
 	for i, s := range c.Servers {
-		if !serverName.MatchString(s.Name) {
+		if !serverName.MatchString(s.Name) || strings.Contains(s.Name, "__") {
 			return fmt.Errorf("%w: servers[%d] has an invalid name", ErrInvalidConfig, i)
 		}
 		if names[s.Name] {
 			return fmt.Errorf("%w: duplicate server %q", ErrInvalidConfig, s.Name)
 		}
 		names[s.Name] = true
-		if strings.TrimSpace(s.Command) == "" {
-			return fmt.Errorf("%w: server %q requires a command", ErrInvalidConfig, s.Name)
+		if strings.TrimSpace(s.Command) == "" || hasControl(s.Command) {
+			return fmt.Errorf("%w: server %q requires a valid command", ErrInvalidConfig, s.Name)
+		}
+		for j, arg := range s.Args {
+			if hasControl(arg) {
+				return fmt.Errorf("%w: server %q has control characters in args[%d]", ErrInvalidConfig, s.Name, j)
+			}
+		}
+		for j, name := range s.EnvAllow {
+			if !envVarName.MatchString(name) {
+				return fmt.Errorf("%w: server %q has invalid env_allow[%d]", ErrInvalidConfig, s.Name, j)
+			}
 		}
 		if !knownRole(s.Role) {
 			return fmt.Errorf("%w: server %q has an invalid role", ErrInvalidConfig, s.Name)
 		}
+		if s.Entrypoint != "" && (strings.TrimSpace(s.Entrypoint) == "" || hasControl(s.Entrypoint)) {
+			return fmt.Errorf("%w: server %q has an invalid entrypoint", ErrInvalidConfig, s.Name)
+		}
+		if s.DepsLock != "" && (strings.TrimSpace(s.DepsLock) == "" || hasControl(s.DepsLock)) {
+			return fmt.Errorf("%w: server %q has an invalid deps_lock", ErrInvalidConfig, s.Name)
+		}
 	}
-	for tool, override := range c.Policy.ToolOverrides {
+	for i, root := range c.Policy.FSRoots {
+		if !validPathEntry(root) {
+			return fmt.Errorf("%w: policy fs_roots[%d] is invalid", ErrInvalidConfig, i)
+		}
+	}
+	for i, path := range c.Policy.ProtectedPaths {
+		if !validPathEntry(path) {
+			return fmt.Errorf("%w: policy protected_paths[%d] is invalid", ErrInvalidConfig, i)
+		}
+	}
+	for i, host := range c.Policy.AllowedHosts {
+		if !validAllowedHost(host) {
+			return fmt.Errorf("%w: policy allowed_hosts[%d] is invalid", ErrInvalidConfig, i)
+		}
+	}
+	for i, name := range c.Policy.EnvAllow {
+		if !envVarName.MatchString(name) {
+			return fmt.Errorf("%w: policy env_allow[%d] is invalid", ErrInvalidConfig, i)
+		}
+	}
+	overrideKeys := make([]string, 0, len(c.Policy.ToolOverrides))
+	for key := range c.Policy.ToolOverrides {
+		overrideKeys = append(overrideKeys, key)
+	}
+	slices.Sort(overrideKeys)
+	for _, key := range overrideKeys {
+		server, tool, ok := strings.Cut(key, "__")
+		if !ok || !names[server] || tool == "" || strings.TrimSpace(tool) != tool || hasControl(tool) {
+			return fmt.Errorf("%w: tool_overrides key %q must reference a configured server and tool", ErrInvalidConfig, key)
+		}
+		override := c.Policy.ToolOverrides[key]
 		if !knownRole(override.Role) {
-			return fmt.Errorf("%w: tool %q has an invalid role", ErrInvalidConfig, tool)
+			return fmt.Errorf("%w: tool %q has an invalid role", ErrInvalidConfig, key)
 		}
 	}
 	return nil
@@ -101,4 +174,240 @@ func knownRole(role string) bool {
 		return true
 	}
 	return false
+}
+
+func hasControl(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+func validPathEntry(p string) bool {
+	return strings.TrimSpace(p) != "" && !hasControl(p)
+}
+
+func validAllowedHost(h string) bool {
+	if h == "" || hasControl(h) {
+		return false
+	}
+	for _, r := range h {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	if strings.ContainsAny(h, "/*?#@\\") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.Zone() == ""
+	}
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		addr, err := netip.ParseAddr(h[1 : len(h)-1])
+		return err == nil && addr.Is6() && addr.Zone() == ""
+	}
+	if strings.ContainsRune(h, ':') {
+		host, port, err := net.SplitHostPort(h)
+		if err != nil || host == "" || !validPort(port) {
+			return false
+		}
+		if strings.HasPrefix(h, "[") {
+			addr, err := netip.ParseAddr(host)
+			return err == nil && addr.Is6() && addr.Zone() == ""
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			return addr.Is4()
+		}
+		return validHostname(host)
+	}
+	return validHostname(h)
+}
+
+func validPort(port string) bool {
+	if port == "" || port[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func validHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if !isASCIIAlnum(label[0]) || !isASCIIAlnum(label[len(label)-1]) {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !isASCIIAlnum(c) && c != '-' {
+				return false
+			}
+		}
+	}
+	last := labels[len(labels)-1]
+	for i := 0; i < len(last); i++ {
+		if last[i] < '0' || last[i] > '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+type jsonSchema int
+
+const (
+	schemaAny jsonSchema = iota
+	schemaRoot
+	schemaServers
+	schemaServer
+	schemaPolicy
+	schemaToolOverrides
+	schemaToolOverride
+)
+
+func checkJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := walkJSONValue(dec, schemaRoot, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("%w: unexpected content after configuration", ErrInvalidConfig)
+	}
+	return nil
+}
+
+func walkJSONValue(dec *json.Decoder, schema jsonSchema, depth int) error {
+	if depth > maxJSONDepth {
+		return fmt.Errorf("%w: configuration nesting too deep", ErrInvalidConfig)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	switch tok {
+	case json.Delim('{'):
+		seen := make(map[string]struct{})
+		for dec.More() {
+			ktok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+			}
+			key, ok := ktok.(string)
+			if !ok {
+				return fmt.Errorf("%w: expected object key", ErrInvalidConfig)
+			}
+			folded := foldKey(key)
+			if _, dup := seen[folded]; dup {
+				return fmt.Errorf("%w: duplicate key %q", ErrInvalidConfig, key)
+			}
+			seen[folded] = struct{}{}
+			childSchema, allowed := nextObjectFieldSchema(schema, key)
+			if !allowed {
+				return fmt.Errorf("%w: unknown or non-canonical field %q", ErrInvalidConfig, key)
+			}
+			if err := walkJSONValue(dec, childSchema, depth+1); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim('}') {
+			return fmt.Errorf("%w: malformed object", ErrInvalidConfig)
+		}
+		return nil
+	case json.Delim('['):
+		elemSchema := schemaAny
+		if schema == schemaServers {
+			elemSchema = schemaServer
+		}
+		for dec.More() {
+			if err := walkJSONValue(dec, elemSchema, depth+1); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim(']') {
+			return fmt.Errorf("%w: malformed array", ErrInvalidConfig)
+		}
+		return nil
+	case json.Delim('}'), json.Delim(']'):
+		return fmt.Errorf("%w: unexpected delimiter %v", ErrInvalidConfig, tok)
+	default:
+		return nil
+	}
+}
+
+func nextObjectFieldSchema(schema jsonSchema, key string) (jsonSchema, bool) {
+	switch schema {
+	case schemaRoot:
+		switch key {
+		case "servers":
+			return schemaServers, true
+		case "policy":
+			return schemaPolicy, true
+		default:
+			return schemaAny, false
+		}
+	case schemaServer:
+		switch key {
+		case "name", "command", "args", "env_allow", "role", "entrypoint", "deps_lock":
+			return schemaAny, true
+		default:
+			return schemaAny, false
+		}
+	case schemaPolicy:
+		switch key {
+		case "fs_roots", "allowed_hosts", "protected_paths", "env_allow":
+			return schemaAny, true
+		case "tool_overrides":
+			return schemaToolOverrides, true
+		default:
+			return schemaAny, false
+		}
+	case schemaToolOverrides:
+		return schemaToolOverride, true
+	case schemaToolOverride:
+		if key == "role" {
+			return schemaAny, true
+		}
+		return schemaAny, false
+	default:
+		return schemaAny, true
+	}
+}
+
+// foldKey maps every rune to the smallest rune in its strings.EqualFold equivalence class.
+func foldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		lowest := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < lowest {
+				lowest = f
+			}
+		}
+		b.WriteRune(lowest)
+	}
+	return b.String()
 }

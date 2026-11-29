@@ -11,17 +11,106 @@ import (
 )
 
 func looksLikePath(s string) bool {
-	return filepath.IsAbs(s) || s == ".." || strings.HasPrefix(s, "../") ||
-		strings.HasPrefix(s, "./") || strings.HasPrefix(s, `..\`) || strings.HasPrefix(s, `.\`)
+	if filepath.IsAbs(s) || s == ".." || strings.HasPrefix(s, "../") ||
+		strings.HasPrefix(s, "./") || strings.HasPrefix(s, `..\`) || strings.HasPrefix(s, `.\`) {
+		return true
+	}
+	if strings.HasPrefix(s, `\`) {
+		// Exclude JSON \uXXXX escape sequences in non-path text fields.
+		if len(s) >= 6 && s[1] == 'u' && isHex4(s[2:6]) {
+			return false
+		}
+		return !strings.ContainsAny(s, "\r\n")
+	}
+	if strings.HasPrefix(s, "//") || strings.HasPrefix(s, `/\`) || strings.HasPrefix(s, "/??/") || s == "/??" {
+		return !strings.ContainsAny(s, "\r\n")
+	}
+	if len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
+		if len(s) >= 3 && (s[2] == '\\' || s[2] == '/') {
+			return true
+		}
+		if !strings.ContainsAny(s, " \t\r\n") {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func isHex4(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isWindowsDriveRelative(s string) bool {
+	if len(s) < 2 || !isASCIIAlpha(s[0]) || s[1] != ':' {
+		return false
+	}
+	return len(s) == 2 || (s[2] != '/' && s[2] != '\\')
+}
+
+// isDeniedPathSyntax rejects UNC paths (\\host\share, //host/share, mixed slashes),
+// Windows device/NT paths (\\?\, \\.\, \??\, /??/), drive-rooted paths (\Windows),
+// and Windows drive-relative paths (C:a) before any filesystem I/O occurs.
+func isDeniedPathSyntax(raw string) bool {
+	if strings.HasPrefix(raw, `\`) ||
+		strings.HasPrefix(raw, "//") ||
+		strings.HasPrefix(raw, `/\`) ||
+		strings.HasPrefix(raw, "/??/") ||
+		raw == "/??" {
+		return true
+	}
+	return isWindowsDriveRelative(raw)
+}
+
+// isShortName83 reports whether part matches a Windows 8.3 short-name pattern
+// such as PROGRA~1 or SECRET~1.ENV.
+func isShortName83(part string) bool {
+	stem, ext, hasExt := strings.Cut(part, ".")
+	if hasExt {
+		if len(ext) == 0 || len(ext) > 3 || strings.Contains(ext, ".") {
+			return false
+		}
+	}
+	if len(stem) < 3 || len(stem) > 8 {
+		return false
+	}
+	prefix, digits, ok := strings.Cut(stem, "~")
+	if !ok || prefix == "" || digits == "" {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // resolvePath resolves links before processing "..". Cleaning the whole input
 // first would silently discard a symlink immediately preceding that component.
-func resolvePath(path string) (string, error) {
-	if path == "" || strings.IndexByte(path, 0) >= 0 {
+//
+// Symlink TOCTOU limit: because the broker validates paths in userspace before a
+// child MCP server opens them, a concurrent writer with access to a parent directory
+// (especially a non-existent parent created between CheckCall and open) could swap a
+// path component for a symlink after resolvePath returns. Eliminating that race
+// requires OS-level containment (e.g. openat2/RESOLVE_BENEATH or container isolation).
+func resolvePath(raw string) (string, error) {
+	if raw == "" || strings.IndexByte(raw, 0) >= 0 || isDeniedPathSyntax(raw) {
 		return "", fs.ErrInvalid
 	}
-	path = filepath.FromSlash(path)
+	path := filepath.FromSlash(raw)
 	volume := filepath.VolumeName(path)
 	tail := path[len(volume):]
 	sep := string(filepath.Separator)
@@ -30,16 +119,15 @@ func resolvePath(path string) (string, error) {
 		base = volume + sep
 	} else {
 		if volume != "" || strings.HasPrefix(tail, sep) {
-			return "", fs.ErrInvalid // Ambiguous Windows drive-relative path.
+			return "", fs.ErrInvalid // Ambiguous Windows drive-relative or rooted path.
 		}
-		cwd, err := os.Getwd()
+		cwd, err := filepath.Abs(".")
 		if err != nil {
 			return "", err
 		}
 		base = cwd
 	}
-	if runtime.GOOS == "windows" && (strings.HasPrefix(volume, `\\?\`) ||
-		strings.HasPrefix(volume, `\\.\`) || strings.HasPrefix(volume, `\??\`)) {
+	if runtime.GOOS == "windows" && (strings.HasPrefix(volume, `\\`) || strings.HasPrefix(volume, `\??\`)) {
 		return "", fs.ErrInvalid
 	}
 	hasParent := false
@@ -63,6 +151,10 @@ func resolvePath(path string) (string, error) {
 		}
 	}
 	resolved, err := resolveExistingParent(filepath.Join(parts...))
+	if err != nil {
+		return "", err
+	}
+	resolved, err = filepath.Abs(resolved)
 	if err != nil {
 		return "", err
 	}
@@ -102,6 +194,11 @@ func resolveExistingParent(path string) (string, error) {
 			if err != nil {
 				return "", err
 			}
+			for _, part := range strings.Split(suffix, string(filepath.Separator)) {
+				if isShortName83(part) {
+					return "", fs.ErrInvalid
+				}
+			}
 			return filepath.Join(resolved, suffix), nil
 		}
 		next := filepath.Dir(parent)
@@ -116,6 +213,85 @@ func within(root, path string) bool {
 	// Rel compares whole components and uses case-insensitive matching on Windows.
 	rel, err := filepath.Rel(root, path)
 	return err == nil && (rel == "." || filepath.IsLocal(rel))
+}
+
+func withinPath(root, path string, caseInsensitive bool) bool {
+	if !caseInsensitive {
+		return within(root, path)
+	}
+	root = filepath.Clean(root)
+	path = filepath.Clean(path)
+	rv := filepath.VolumeName(root)
+	pv := filepath.VolumeName(path)
+	if !strings.EqualFold(rv, pv) {
+		return false
+	}
+	sep := string(filepath.Separator)
+	rt := root[len(rv):]
+	pt := path[len(pv):]
+	if strings.HasPrefix(rt, sep) != strings.HasPrefix(pt, sep) {
+		return false
+	}
+	rParts := splitPathParts(rt, sep)
+	pParts := splitPathParts(pt, sep)
+	if len(rParts) > len(pParts) {
+		return false
+	}
+	for i := range rParts {
+		if !strings.EqualFold(rParts[i], pParts[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func splitPathParts(tail, sep string) []string {
+	raw := strings.Split(tail, sep)
+	parts := make([]string, 0, len(raw))
+	for _, part := range raw {
+		if part != "" && part != "." {
+			parts = append(parts, part)
+		}
+	}
+	return parts
+}
+
+func protectedMatch(protectedRoot, candidate string) bool {
+	foldCase := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+	// Treat both descendants of a protected path and ancestor directories
+	// containing a protected path as protected.
+	if withinPath(protectedRoot, candidate, foldCase) || withinPath(candidate, protectedRoot, foldCase) {
+		return true
+	}
+	return sameFileOverlap(protectedRoot, candidate)
+}
+
+func sameFileOverlap(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	if errA == nil && errB == nil && os.SameFile(infoA, infoB) {
+		return true
+	}
+	if errA == nil && hasSameFileAncestor(b, infoA) {
+		return true
+	}
+	if errB == nil && hasSameFileAncestor(a, infoB) {
+		return true
+	}
+	return false
+}
+
+func hasSameFileAncestor(path string, target os.FileInfo) bool {
+	for cur := path; ; {
+		if fi, err := os.Stat(cur); err == nil && os.SameFile(target, fi) {
+			return true
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			return false
+		}
+		cur = next
+	}
 }
 
 func underAny(roots []string, path string) bool {
@@ -143,7 +319,7 @@ func (e *Engine) readsProtected(raw json.RawMessage) bool {
 		}
 		for _, protected := range e.cfg.ProtectedPaths {
 			root, err := resolvePath(protected)
-			if err != nil || within(root, resolved) {
+			if err != nil || protectedMatch(root, resolved) {
 				return true
 			}
 		}

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestFingerprint(t *testing.T) {
@@ -27,16 +28,20 @@ func TestFingerprint(t *testing.T) {
 }
 
 func TestLogger(t *testing.T) {
-	const args = `{"password":"private-value"}`
+	const (
+		args      = `{"password":"private-value"}`
+		hexSecret = "0123456789abcdef"
+	)
 	fixed := time.Date(2025, 1, 1, 2, 3, 4, 0, time.UTC)
 	for _, tc := range []struct {
-		name, input, want string
-		timestamp         time.Time
+		name, input string
+		timestamp   time.Time
 	}{
-		{"valid fingerprint", Fingerprint([]byte(args)), Fingerprint([]byte(args)), fixed},
-		{"raw args supplied by mistake", args, Fingerprint([]byte(args)), fixed},
-		{"nonhex of digest length", "secret-token-123", Fingerprint([]byte("secret-token-123")), fixed},
-		{"no args or timestamp", "", "", time.Time{}},
+		{"drops 16-hex secret supplied in ArgsSHA", hexSecret, fixed},
+		{"drops raw args supplied in ArgsSHA", args, fixed},
+		{"drops nonhex of digest length", "secret-token-123", fixed},
+		{"drops precomputed digest passed to Log", Fingerprint([]byte(args)), fixed},
+		{"no args or timestamp", "", time.Time{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -49,8 +54,9 @@ func TestLogger(t *testing.T) {
 			}
 			line := buf.String()
 			if strings.Count(line, "\n") != 1 || !strings.HasSuffix(line, "\n") ||
-				strings.Contains(line, "private-value") || strings.Contains(line, "secret-token-123") {
-				t.Fatal("expected a single JSONL record without raw arguments")
+				strings.Contains(line, "private-value") || strings.Contains(line, "secret-token-123") ||
+				strings.Contains(line, hexSecret) {
+				t.Fatal("expected a single JSONL record without raw arguments or caller ArgsSHA")
 			}
 			var fields map[string]json.RawMessage
 			if err := json.Unmarshal(buf.Bytes(), &fields); err != nil {
@@ -69,12 +75,213 @@ func TestLogger(t *testing.T) {
 				}
 				e.Time = got.Time
 			}
-			e.ArgsSHA = tc.want
+			e.Reason = `line one\u000aline two`
+			e.ArgsSHA = ""
 			if got != e {
-				t.Fatal("logged metadata or fingerprint differs from expected event")
+				t.Fatalf("got %+v, want %+v", got, e)
 			}
 		})
 	}
+}
+
+func TestLogWithArgs(t *testing.T) {
+	fixed := time.Date(2025, 1, 1, 2, 3, 4, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		presetSHA string
+		args      []byte
+		forbid    string
+	}{
+		{"hashes json arguments", "", []byte(`{"password":"private-value"}`), "private-value"},
+		{"hashes 16-hex secret instead of passing through", "", []byte("0123456789abcdef"), "0123456789abcdef"},
+		{"ignores caller ArgsSHA", "deadbeefcafebabe", []byte("abc"), "deadbeefcafebabe"},
+		{"hashes empty slice", "deadbeefcafebabe", []byte{}, "deadbeefcafebabe"},
+		{"hashes nil slice", "deadbeefcafebabe", nil, "deadbeefcafebabe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			e := Event{
+				Time: fixed, RPCID: "7", Server: "fetch", Tool: "get", Method: "tools/call",
+				Decision: "allow", Rule: "ok", Reason: "allowed", ArgsSHA: tc.presetSHA,
+			}
+			if err := New(&buf).LogWithArgs(e, tc.args); err != nil {
+				t.Fatal(err)
+			}
+			line := buf.String()
+			if tc.forbid != "" && strings.Contains(line, tc.forbid) {
+				t.Fatalf("output leaked forbidden value %q: %s", tc.forbid, line)
+			}
+			var got Event
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			wantSHA := Fingerprint(tc.args)
+			if got.ArgsSHA != wantSHA {
+				t.Fatalf("ArgsSHA = %q, want %q", got.ArgsSHA, wantSHA)
+			}
+			if string(tc.args) == "0123456789abcdef" && got.ArgsSHA == "0123456789abcdef" {
+				t.Fatal("16-hex secret was logged verbatim")
+			}
+		})
+	}
+}
+
+func TestSanitizeAndCap(t *testing.T) {
+	fixed := time.Date(2025, 1, 1, 2, 3, 4, 0, time.UTC)
+
+	t.Run("escapes C0 C1 DEL bidi and invalid UTF-8 in all string fields", func(t *testing.T) {
+		dangerous := "a\x00\n\x1b\x7f\u0085\u009b\u202a\u202eb\xffc"
+		wantEscaped := `a\u0000\u000a\u001b\u007f\u0085\u009b\u202a\u202eb\xffc`
+		allBidiAndControls := "\x00\x07\t\n\r\x1b\x7f\u0080\u0085\u009b\u009f\u061c\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+
+		var buf bytes.Buffer
+		e := Event{
+			Time:     fixed,
+			RPCID:    dangerous,
+			Server:   allBidiAndControls,
+			Tool:     dangerous,
+			Method:   allBidiAndControls,
+			Decision: dangerous,
+			Rule:     allBidiAndControls,
+			Reason:   dangerous,
+		}
+		if err := New(&buf).LogWithArgs(e, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		line := buf.String()
+		if strings.Count(line, "\n") != 1 || !strings.HasSuffix(line, "\n") {
+			t.Fatalf("expected single JSONL line, got %q", line)
+		}
+		raw := strings.TrimSuffix(line, "\n")
+		for _, r := range raw {
+			if needsEscape(r) {
+				t.Fatalf("raw JSONL line contains unescaped control/bidi rune %U", r)
+			}
+		}
+		var got Event
+		if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.RPCID != wantEscaped || got.Tool != wantEscaped || got.Decision != wantEscaped || got.Reason != wantEscaped {
+			t.Fatalf("unexpected escaped fields: %+v", got)
+		}
+		for _, field := range []string{got.RPCID, got.Server, got.Tool, got.Method, got.Decision, got.Rule, got.Reason, got.ArgsSHA} {
+			if !utf8.ValidString(field) {
+				t.Fatalf("field is not valid UTF-8: %q", field)
+			}
+			if len(field) > maxFieldBytes {
+				t.Fatalf("field exceeds %d bytes: len=%d", maxFieldBytes, len(field))
+			}
+			for _, r := range field {
+				if needsEscape(r) {
+					t.Fatalf("decoded field contains raw control/bidi rune %U", r)
+				}
+			}
+		}
+	})
+
+	t.Run("caps all string fields at 512 bytes", func(t *testing.T) {
+		long := strings.Repeat("x", 1000)
+		var buf bytes.Buffer
+		e := Event{
+			Time:     fixed,
+			RPCID:    long,
+			Server:   long,
+			Tool:     long,
+			Method:   long,
+			Decision: long,
+			Rule:     long,
+			Reason:   long,
+		}
+		if err := New(&buf).Log(e); err != nil {
+			t.Fatal(err)
+		}
+		var got Event
+		if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		for name, field := range map[string]string{
+			"RPCID": got.RPCID, "Server": got.Server, "Tool": got.Tool, "Method": got.Method,
+			"Decision": got.Decision, "Rule": got.Rule, "Reason": got.Reason,
+		} {
+			if len(field) != maxFieldBytes {
+				t.Errorf("%s len = %d, want %d", name, len(field), maxFieldBytes)
+			}
+		}
+	})
+
+	t.Run("cap applies after escaping and respects UTF-8 boundaries", func(t *testing.T) {
+		var buf bytes.Buffer
+		e := Event{
+			Time:   fixed,
+			Server: strings.Repeat("a", 510) + "😀",
+			Reason: strings.Repeat("\x1b", 200),
+		}
+		if err := New(&buf).Log(e); err != nil {
+			t.Fatal(err)
+		}
+		var got Event
+		if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !utf8.ValidString(got.Server) || got.Server != strings.Repeat("a", 510) {
+			t.Fatalf("Server UTF-8 boundary cap failed: len=%d valid=%v", len(got.Server), utf8.ValidString(got.Server))
+		}
+		wantReason := strings.Repeat(`\u001b`, 85) // 85 * 6 = 510 <= 512
+		if got.Reason != wantReason {
+			t.Fatalf("Reason len=%d, want %d", len(got.Reason), len(wantReason))
+		}
+	})
+}
+
+func TestNilLoggerAndUTCTime(t *testing.T) {
+	var nilLogger *Logger
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"New(nil).Log", func() error { return New(nil).Log(Event{}) }},
+		{"New(nil).LogWithArgs", func() error { return New(nil).LogWithArgs(Event{}, []byte("a")) }},
+		{"nil Logger.Log", func() error { return nilLogger.Log(Event{}) }},
+		{"nil Logger.LogWithArgs", func() error { return nilLogger.LogWithArgs(Event{}, []byte("a")) }},
+		{"zero Logger.Log", func() error { return (&Logger{}).Log(Event{}) }},
+		{"zero Logger.LogWithArgs", func() error { return (&Logger{}).LogWithArgs(Event{}, []byte("a")) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.fn(); !errors.Is(err, ErrWrite) {
+				t.Fatalf("err = %v, want ErrWrite", err)
+			}
+		})
+	}
+
+	t.Run("normalizes non-UTC Time to UTC", func(t *testing.T) {
+		tzPos := time.FixedZone("UTC+3", 3*3600)
+		tsPos := time.Date(2025, 1, 1, 5, 3, 4, 0, tzPos)
+		var buf bytes.Buffer
+		if err := New(&buf).Log(Event{Time: tsPos}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(buf.String(), `"time":"2025-01-01T02:03:04Z"`) {
+			t.Fatalf("expected UTC timestamp, got %s", buf.String())
+		}
+		var got Event
+		if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Time.Location() != time.UTC || !got.Time.Equal(tsPos) {
+			t.Fatalf("got time %v (%v), want UTC %v", got.Time, got.Time.Location(), tsPos.UTC())
+		}
+
+		tzNeg := time.FixedZone("UTC-5", -5*3600)
+		tsNeg := time.Date(2025, 1, 1, 20, 0, 0, 0, tzNeg)
+		buf.Reset()
+		if err := New(&buf).LogWithArgs(Event{Time: tsNeg}, []byte("abc")); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(buf.String(), `"time":"2025-01-02T01:00:00Z"`) {
+			t.Fatalf("expected UTC timestamp, got %s", buf.String())
+		}
+	})
 }
 
 func TestLoggerError(t *testing.T) {
@@ -96,7 +303,13 @@ func TestConcurrentLog(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := logger.Log(Event{RPCID: strconv.Itoa(i)}); err != nil {
+			var err error
+			if i%2 == 0 {
+				err = logger.Log(Event{RPCID: strconv.Itoa(i)})
+			} else {
+				err = logger.LogWithArgs(Event{RPCID: strconv.Itoa(i)}, []byte(strconv.Itoa(i)))
+			}
+			if err != nil {
 				t.Error(err)
 			}
 		}()
