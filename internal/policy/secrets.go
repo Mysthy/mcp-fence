@@ -32,6 +32,9 @@ type secretSet struct {
 	encPatterns map[string]struct{}
 	// chunkPatterns are the normalized forms (see normalizeChunk) used by chunk detection.
 	chunkPatterns map[string]struct{}
+	// incomplete is set when observation could not inspect all of a result (embedded JSON
+	// candidates beyond the attempt limit). The session then treats the result as unreadable.
+	incomplete bool
 }
 
 func (w *secretSet) empty() bool {
@@ -104,7 +107,7 @@ func isSecretDelimiter(r rune) bool {
 	return unicode.IsSpace(r) || strings.ContainsRune(`:=,;'"()[]{}<>@#\&`, r)
 }
 
-const maxEmbeddedJSONAttempts = 32
+const maxEmbeddedJSONAttempts = 128
 
 // observeEmbeddedJSON decodes a JSON value starting at any '{' or '[' of s (and a whole
 // quoted string), so JSON wrapped in prefixed or suffixed text is still inspected.
@@ -119,9 +122,14 @@ func (w *secretSet) observeEmbeddedJSON(s string, depth int) {
 		}
 	}
 	attempts := 0
-	for i := 0; i < len(s) && attempts < maxEmbeddedJSONAttempts; i++ {
+	for i := 0; i < len(s); i++ {
 		if s[i] != '{' && s[i] != '[' {
 			continue
+		}
+		if attempts >= maxEmbeddedJSONAttempts {
+			// Candidates remain that were never decoded: the secret may sit behind them.
+			w.incomplete = true
+			return
 		}
 		attempts++
 		dec := json.NewDecoder(strings.NewReader(s[i:]))
@@ -129,6 +137,8 @@ func (w *secretSet) observeEmbeddedJSON(s string, depth int) {
 		var nested any
 		if dec.Decode(&nested) == nil {
 			w.observeDepth(nested, depth+1)
+			// Brackets inside the decoded value were observed with it.
+			i += int(dec.InputOffset()) - 1
 		}
 	}
 }

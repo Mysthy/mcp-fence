@@ -2,6 +2,7 @@ package policy
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -27,9 +28,10 @@ import (
 //
 // Residual limits (documented in README.md): data split over more calls than fit in the
 // buffer window, chunks transformed individually (for example each chunk encoded with a
-// different scheme), secrets whose normalized form exceeds maxChunkPatternBytes, sessions
-// holding more than maxChunkPatterns patterns, and calls with more than maxChunkFieldBytes
-// of string data are only checked by the exact-match and wire-order checks.
+// different scheme), secrets whose normalized form exceeds maxChunkPatternLen and sessions
+// holding more than maxChunkPatterns patterns are only checked by the exact-match and
+// wire-order checks. A call whose string data (with the egress buffer) exceeds
+// maxChunkFieldBytes is denied as secret_egress while any secret is being watched.
 const (
 	egressBufferBytes   = 4096
 	maxChunkPatterns    = 4096
@@ -111,9 +113,14 @@ func callFields(args map[string]any) []string {
 		}
 		switch v := v.(type) {
 		case map[string]any:
-			for k, item := range v {
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys) // Stable order: the scan budget must cut the same fields every time.
+			for _, k := range keys {
 				add(k)
-				walk(item, depth+1)
+				walk(v[k], depth+1)
 			}
 		case []any:
 			for _, item := range v {
@@ -138,21 +145,25 @@ type fieldIndex struct {
 	bytes    [256]bool
 }
 
-func newFieldIndex(fields []string) *fieldIndex {
-	ix := &fieldIndex{
+// newFieldIndex indexes fields until maxChunkFieldBytes is spent. complete is false when a
+// field had to be skipped, in which case the index cannot clear anything.
+func newFieldIndex(fields []string) (ix *fieldIndex, complete bool) {
+	ix = &fieldIndex{
 		whole:    make(map[string]struct{}),
 		prefixes: make(map[string]struct{}),
 		suffixes: make(map[string]struct{}),
 		shingles: make(map[string]struct{}),
 	}
+	complete = true
 	seenLen := make(map[int]struct{})
 	budget := maxChunkFieldBytes
 	for _, f := range fields {
-		if budget <= 0 {
-			break
-		}
 		if _, dup := ix.whole[f]; dup {
 			continue
+		}
+		if budget <= 0 {
+			complete = false
+			break
 		}
 		budget -= len(f)
 		if len(f) <= maxAffixLen {
@@ -173,7 +184,7 @@ func newFieldIndex(fields []string) *fieldIndex {
 			ix.shingles[f[i:i+shingleLen]] = struct{}{}
 		}
 	}
-	return ix
+	return ix, complete
 }
 
 func (ix *fieldIndex) covers(s string) bool {
@@ -225,12 +236,18 @@ func (ix *fieldIndex) covers(s string) bool {
 	return reach[n]
 }
 
-// chunked reports whether a watched secret can be assembled from fields.
+// chunked reports whether a watched secret can be assembled from fields. It also reports
+// true when the fields exceed the scan budget and could not be fully inspected.
 func (w *secretSet) chunked(fields []string) bool {
 	if len(w.chunkPatterns) == 0 || len(fields) == 0 {
 		return false
 	}
-	ix := newFieldIndex(fields)
+	ix, complete := newFieldIndex(fields)
+	if !complete {
+		// The scan budget ran out before every field was indexed: the call cannot be
+		// cleared, so fail closed (secret_egress).
+		return true
+	}
 	for p := range w.chunkPatterns {
 		if ix.covers(p) {
 			return true
@@ -249,10 +266,21 @@ func (s *Session) recordEgress(fields []string) {
 		s.egress = append(s.egress, f)
 		s.egressBytes += len(f)
 	}
+	// Trim only the excess from the oldest fields: a fragment still inside the window
+	// must survive even when its field started before it.
+	excess := s.egressBytes - egressBufferBytes
 	drop := 0
-	for s.egressBytes > egressBufferBytes && drop < len(s.egress) {
-		s.egressBytes -= len(s.egress[drop])
-		drop++
+	for excess > 0 && drop < len(s.egress) {
+		oldest := s.egress[drop]
+		if len(oldest) <= excess {
+			excess -= len(oldest)
+			s.egressBytes -= len(oldest)
+			drop++
+			continue
+		}
+		s.egress[drop] = oldest[excess:]
+		s.egressBytes -= excess
+		excess = 0
 	}
 	if drop > 0 {
 		s.egress = append([]string(nil), s.egress[drop:]...)

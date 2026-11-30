@@ -26,10 +26,9 @@ func looksLikePath(s string) bool {
 	case '/':
 		return true
 	case '\\':
-		// A bare backslash-u escape sequence in free text is not a rooted path.
-		if len(s) >= 6 && s[1] == 'u' && isHex4(s[2:6]) && !strings.ContainsAny(s[6:], `/\`) {
-			return false
-		}
+		// A leading backslash is a rooted Windows path even when it looks like a
+		// backslash-u escape (ꯍ can name a directory): ambiguous values go through
+		// path validation, which denies them.
 		return true
 	}
 	if len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
@@ -48,19 +47,6 @@ func looksLikePath(s string) bool {
 
 func isASCIIAlpha(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-}
-
-func isHex4(s string) bool {
-	if len(s) != 4 {
-		return false
-	}
-	for i := 0; i < 4; i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
-	}
-	return true
 }
 
 func isWindowsDriveRelative(s string) bool {
@@ -192,6 +178,22 @@ func resolvePath(raw string) (string, error) {
 		}
 	}
 	return resolved, nil
+}
+
+// equivalentPaths reports whether two resolved paths name the same target. Exact equality
+// always qualifies. On platforms whose volumes are usually case-insensitive a case-only
+// difference is accepted only when both paths exist and are the same file: the volume may
+// be case-sensitive, where the two spellings are different directories.
+func equivalentPaths(a, b string, foldOS bool) bool {
+	if a == b {
+		return true
+	}
+	if !foldOS || !strings.EqualFold(a, b) {
+		return false
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 func resolveExistingParent(path string) (string, error) {
@@ -334,6 +336,9 @@ func (e *Engine) readsProtected(raw json.RawMessage) bool {
 		return true
 	}
 	for _, path := range targets.paths {
+		if hasGlobMeta(path) {
+			return true // A glob can expand to a protected file.
+		}
 		resolved, err := resolvePath(path)
 		if err != nil {
 			return true

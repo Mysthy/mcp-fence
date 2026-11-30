@@ -163,7 +163,7 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 	// one: reading a secret after untrusted data is allowed, and egress is caught later.
 	sink := role == RoleSink || role == RoleUntrustedReader || hints.Destructive || hints.OpenWorld ||
 		(hints.ReadOnly != nil && !*hints.ReadOnly) ||
-		len(targets.urls) > 0 || len(targets.hosts) > 0
+		len(targets.urls) > 0 || len(targets.hosts) > 0 || len(targets.hostPorts) > 0
 	untrusted := role == RoleUntrustedReader || hints.OpenWorld
 	fields := callFields(args)
 	if d := s.checkFlow(c.Server, sink, args, c.Args, fields); !d.Allow {
@@ -173,6 +173,11 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 		return deny("invalid_arguments", "invalid path or URL argument")
 	}
 	for _, path := range targets.paths {
+		// A glob is expanded by the server after validation and can match a symlink that
+		// leaves the roots, so path arguments with glob metacharacters are denied.
+		if hasGlobMeta(path) {
+			return deny("path_outside_roots", "glob patterns are not permitted in path arguments")
+		}
 		resolved, err := resolvePath(path)
 		if err != nil || !underAny(e.cfg.FSRoots, resolved) {
 			return deny("path_outside_roots", "path is outside the permitted roots or cannot be resolved")
@@ -186,6 +191,11 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 	for _, raw := range targets.hosts {
 		if !e.allowedHostValue(raw) {
 			return deny("host_not_allowed", "host requires an allowed host")
+		}
+	}
+	for _, hp := range targets.hostPorts {
+		if !e.allowedHostPort(hp.host, hp.port) {
+			return deny("host_not_allowed", "host and port require an allowed host")
 		}
 	}
 	// Re-check under the write lock: concurrent calls (and the cross-call egress buffer)
@@ -415,6 +425,9 @@ func (e *Engine) ObserveResult(s *Session, c Call, result json.RawMessage) {
 			return
 		}
 		s.secrets.observe(values)
+		if s.secrets.incomplete {
+			s.unreadable = true
+		}
 	}
 }
 
@@ -551,7 +564,13 @@ type argumentTargets struct {
 	paths []string
 	urls  []string
 	hosts []string
+	// hostPorts are host arguments that sit next to a "port" argument in the same object.
+	hostPorts []hostPort
 }
+
+type hostPort struct{ host, port string }
+
+func hasGlobMeta(s string) bool { return strings.ContainsAny(s, "*?[") }
 
 // Preserve the field name through an array (e.g. paths), including nested arguments.
 func (t *argumentTargets) collect(field string, v any) bool {
@@ -566,7 +585,14 @@ func (t *argumentTargets) collect(field string, v any) bool {
 		if kind := fieldKind(field); kind != "" && !strings.HasPrefix(kind, "weak") {
 			return false
 		}
+		port, hasPort := siblingPort(v)
 		for name, item := range v {
+			if hasPort && fieldKind(name) == "host" {
+				if h, ok := item.(string); ok {
+					t.hostPorts = append(t.hostPorts, hostPort{host: h, port: port})
+					continue
+				}
+			}
 			if !t.collect(name, item) {
 				return false
 			}
@@ -591,11 +617,14 @@ func (t *argumentTargets) collect(field string, v any) bool {
 				t.paths = append(t.paths, s)
 			}
 			return true
-		case "weakurl":
+		case "weakurl", "weakdest":
 			// Ambiguous names (origin, endpoint, ...): URLs and host-like values only.
+			// endpoint/webhook/callback name a network destination: a single-label host
+			// ("intranet") is checked too. Other weak names (origin: a git remote called
+			// "main") need a host-like value.
 			if looksLikeURL(s) {
 				t.urls = append(t.urls, s)
-			} else if strings.ContainsAny(s, ".:/") {
+			} else if s != "" && (fieldKind(field) == "weakdest" || strings.ContainsAny(s, ".:/")) {
 				t.hosts = append(t.hosts, s)
 			}
 			return true
@@ -612,6 +641,46 @@ func (t *argumentTargets) collect(field string, v any) bool {
 	return true
 }
 
+// siblingPort returns the value of a "port"-named field of the same object.
+func siblingPort(m map[string]any) (string, bool) {
+	for name, item := range m {
+		words := splitFieldWords(name)
+		if len(words) == 0 || words[len(words)-1] != "port" {
+			continue
+		}
+		switch v := item.(type) {
+		case string:
+			return v, true
+		case json.Number:
+			return v.String(), true
+		}
+	}
+	return "", false
+}
+
+// allowedHostPort checks a host argument combined with a separate port argument. The pair
+// must match an allowed_hosts entry with that port; an entry without a port matches only
+// the default ports 80 and 443 (as for URLs).
+func (e *Engine) allowedHostPort(host, port string) bool {
+	if !isValidPort(port) || host == "" || host != strings.TrimSpace(host) ||
+		strings.ContainsAny(host, "/?#@% \t\r\n\\") {
+		return false
+	}
+	entry, ok := parseAllowedHost(host)
+	if !ok || entry.port != "" {
+		return false
+	}
+	for _, allowed := range e.allowedHosts {
+		if allowed.host != entry.host {
+			continue
+		}
+		if allowed.port == port || (allowed.port == "" && (port == "80" || port == "443")) {
+			return true
+		}
+	}
+	return false
+}
+
 var (
 	pathWords = map[string]struct{}{
 		"path": {}, "paths": {}, "pathname": {}, "filepath": {}, "filepaths": {}, "file": {}, "files": {},
@@ -622,9 +691,9 @@ var (
 	}
 	weakPathWords = map[string]struct{}{"from": {}, "to": {}, "pattern": {}, "patterns": {}}
 	urlWords      = map[string]struct{}{"url": {}, "urls": {}, "uri": {}, "uris": {}, "href": {}}
-	weakURLWords  = map[string]struct{}{
+	weakURLWords  = map[string]struct{}{"origin": {}, "origins": {}, "link": {}, "links": {}}
+	weakDestWords = map[string]struct{}{
 		"endpoint": {}, "endpoints": {}, "webhook": {}, "webhooks": {}, "callback": {}, "callbacks": {},
-		"origin": {}, "origins": {}, "link": {}, "links": {},
 	}
 	hostWords = map[string]struct{}{
 		"host": {}, "hosts": {}, "hostname": {}, "hostnames": {}, "domain": {}, "domains": {},
@@ -657,6 +726,9 @@ func fieldKind(name string) string {
 	}
 	if _, ok := hostWords[last]; ok {
 		return "host"
+	}
+	if _, ok := weakDestWords[last]; ok {
+		return "weakdest"
 	}
 	if _, ok := weakURLWords[last]; ok {
 		return "weakurl"
