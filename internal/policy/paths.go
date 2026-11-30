@@ -232,21 +232,42 @@ func resolveExistingParent(path string) (string, error) {
 	}
 }
 
-func within(root, path string) bool {
-	// Rel compares whole components and uses case-insensitive matching on Windows.
-	rel, err := filepath.Rel(root, path)
-	return err == nil && (rel == "." || filepath.IsLocal(rel))
+// foldsCase reports whether volumes on this OS are usually case-insensitive.
+func foldsCase() bool { return runtime.GOOS == "windows" || runtime.GOOS == "darwin" }
+
+func within(root, path string) bool { return withinFold(root, path, foldsCase()) }
+
+// withinFold reports whether path is root or lies below it. Components must match exactly.
+// When foldOS is set, a case-only difference is accepted only if the matching prefix of
+// path and root both exist and are the same file: the volume (or directory) may be
+// case-sensitive, where the two spellings name different directories. Otherwise deny.
+func withinFold(root, path string, foldOS bool) bool {
+	if !foldOS {
+		rel, err := filepath.Rel(root, path)
+		return err == nil && (rel == "." || filepath.IsLocal(rel))
+	}
+	root, path = filepath.Clean(root), filepath.Clean(path)
+	if withinPath(root, path, false) {
+		return true
+	}
+	if !withinPath(root, path, true) {
+		return false
+	}
+	// Case-only difference: compare the existing prefix of path that spans root.
+	sep := string(filepath.Separator)
+	rv, pv := filepath.VolumeName(root), filepath.VolumeName(path)
+	rParts := splitPathParts(root[len(rv):], sep)
+	pParts := splitPathParts(path[len(pv):], sep)
+	prefix := pv + sep + strings.Join(pParts[:len(rParts)], sep)
+	return equivalentPaths(root, prefix, true)
 }
 
 func withinPath(root, path string, caseInsensitive bool) bool {
-	if !caseInsensitive {
-		return within(root, path)
-	}
 	root = filepath.Clean(root)
 	path = filepath.Clean(path)
 	rv := filepath.VolumeName(root)
 	pv := filepath.VolumeName(path)
-	if !strings.EqualFold(rv, pv) {
+	if caseInsensitive && !strings.EqualFold(rv, pv) || !caseInsensitive && rv != pv {
 		return false
 	}
 	sep := string(filepath.Separator)
@@ -261,7 +282,7 @@ func withinPath(root, path string, caseInsensitive bool) bool {
 		return false
 	}
 	for i := range rParts {
-		if !strings.EqualFold(rParts[i], pParts[i]) {
+		if caseInsensitive && !strings.EqualFold(rParts[i], pParts[i]) || !caseInsensitive && rParts[i] != pParts[i] {
 			return false
 		}
 	}
@@ -280,7 +301,7 @@ func splitPathParts(tail, sep string) []string {
 }
 
 func protectedMatch(protectedRoot, candidate string) bool {
-	foldCase := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+	foldCase := foldsCase()
 	// Treat both descendants of a protected path and ancestor directories
 	// containing a protected path as protected.
 	if withinPath(protectedRoot, candidate, foldCase) || withinPath(candidate, protectedRoot, foldCase) {

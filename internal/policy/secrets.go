@@ -35,13 +35,23 @@ type secretSet struct {
 	// incomplete is set when observation could not inspect all of a result (embedded JSON
 	// candidates beyond the attempt limit). The session then treats the result as unreadable.
 	incomplete bool
+	// b64Budget and b64Bytes bound the base64 decoding of one observe call.
+	b64Budget int
+	b64Bytes  int
 }
 
 func (w *secretSet) empty() bool {
 	return len(w.patterns) == 0 && len(w.hexPatterns) == 0
 }
 
+const (
+	maxBase64Decodes    = 256
+	maxBase64DecodeSize = 4 << 20
+	minBase64Candidate  = 12
+)
+
 func (w *secretSet) observe(v any) {
+	w.b64Budget, w.b64Bytes = maxBase64Decodes, maxBase64DecodeSize
 	w.observeDepth(v, 0)
 }
 
@@ -100,7 +110,58 @@ func (w *secretSet) observeString(s string, depth int) {
 
 	if depth < maxSecretDecodeDepth {
 		w.observeEmbeddedJSON(s, depth)
+		w.observeBase64(s, depth)
 	}
+}
+
+// observeBase64 decodes valid standard or URL-safe base64 (padded or not, optionally
+// wrapped by whitespace) found in s, either as the whole value or as a token, and observes
+// the decoded text so a secret inside an MCP resource blob or image/audio data is watched.
+// Decoded data that is not valid UTF-8 cannot be a text secret and is skipped.
+func (w *secretSet) observeBase64(s string, depth int) {
+	try := func(c string) {
+		if len(c) < minBase64Candidate {
+			return
+		}
+		dec, ok := decodeBase64(c)
+		if !ok || len(dec) < minSecretLen || !utf8.Valid(dec) {
+			return
+		}
+		if w.b64Budget <= 0 || len(dec) > w.b64Bytes {
+			w.incomplete = true // Decoding budget exhausted: the rest was not inspected.
+			return
+		}
+		w.b64Budget--
+		w.b64Bytes -= len(dec)
+		w.observeString(string(dec), depth+1)
+	}
+	whole := strings.Join(strings.Fields(s), "")
+	try(whole)
+	for _, tok := range strings.Fields(s) {
+		if tok != whole {
+			try(tok)
+		}
+	}
+}
+
+func decodeBase64(c string) ([]byte, bool) {
+	c = strings.TrimRight(c, "=")
+	if len(c)%4 == 1 {
+		return nil, false
+	}
+	for i := 0; i < len(c); i++ {
+		ch := c[i]
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+			ch == '+' || ch == '/' || ch == '-' || ch == '_') {
+			return nil, false
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+		if dec, err := enc.DecodeString(c); err == nil {
+			return dec, true
+		}
+	}
+	return nil, false
 }
 
 func isSecretDelimiter(r rune) bool {

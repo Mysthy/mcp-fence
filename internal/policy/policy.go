@@ -585,13 +585,19 @@ func (t *argumentTargets) collect(field string, v any) bool {
 		if kind := fieldKind(field); kind != "" && !strings.HasPrefix(kind, "weak") {
 			return false
 		}
-		port, hasPort := siblingPort(v)
-		for name, item := range v {
-			if hasPort && fieldKind(name) == "host" {
-				if h, ok := item.(string); ok {
-					t.hostPorts = append(t.hostPorts, hostPort{host: h, port: port})
-					continue
-				}
+		ports, ok := siblingPorts(v)
+		if !ok {
+			return false // A non-scalar port cannot be paired with a host.
+		}
+		keys := make([]string, 0, len(v))
+		for name := range v {
+			keys = append(keys, name)
+		}
+		slices.Sort(keys)
+		for _, name := range keys {
+			item := v[name]
+			if len(ports) > 0 && t.collectHostPorts(name, item, ports) {
+				continue
 			}
 			if !t.collect(name, item) {
 				return false
@@ -641,21 +647,64 @@ func (t *argumentTargets) collect(field string, v any) bool {
 	return true
 }
 
-// siblingPort returns the value of a "port"-named field of the same object.
-func siblingPort(m map[string]any) (string, bool) {
-	for name, item := range m {
+// siblingPorts returns the values of every "port"-named field of the same object, in key
+// order. ok is false when one of them is not a string or number.
+func siblingPorts(m map[string]any) (ports []string, ok bool) {
+	keys := make([]string, 0, len(m))
+	for name := range m {
+		keys = append(keys, name)
+	}
+	slices.Sort(keys)
+	for _, name := range keys {
 		words := splitFieldWords(name)
 		if len(words) == 0 || words[len(words)-1] != "port" {
 			continue
 		}
-		switch v := item.(type) {
+		switch v := m[name].(type) {
 		case string:
-			return v, true
+			ports = append(ports, v)
 		case json.Number:
-			return v.String(), true
+			ports = append(ports, v.String())
+		default:
+			return nil, false
 		}
 	}
-	return "", false
+	return ports, true
+}
+
+// collectHostPorts pairs a host-like value (host, hosts[] element, or a weakdest/weakurl
+// value that is not a URL) with every sibling port. It reports whether it consumed the value.
+func (t *argumentTargets) collectHostPorts(name string, item any, ports []string) bool {
+	kind := fieldKind(name)
+	if kind != "host" && kind != "weakdest" && kind != "weakurl" {
+		return false
+	}
+	var hosts []string
+	switch v := item.(type) {
+	case string:
+		hosts = []string{v}
+	case []any:
+		for _, el := range v {
+			s, ok := el.(string)
+			if !ok {
+				return false // Left to collect, which rejects or recurses.
+			}
+			hosts = append(hosts, s)
+		}
+	default:
+		return false
+	}
+	for _, h := range hosts {
+		if kind != "host" && (looksLikeURL(h) || !(kind == "weakdest" || strings.ContainsAny(h, ".:/"))) {
+			return false
+		}
+	}
+	for _, h := range hosts {
+		for _, port := range ports {
+			t.hostPorts = append(t.hostPorts, hostPort{host: h, port: port})
+		}
+	}
+	return true
 }
 
 // allowedHostPort checks a host argument combined with a separate port argument. The pair

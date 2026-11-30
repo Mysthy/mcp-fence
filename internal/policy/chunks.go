@@ -29,8 +29,8 @@ import (
 // Residual limits (documented in README.md): data split over more calls than fit in the
 // buffer window, chunks transformed individually (for example each chunk encoded with a
 // different scheme), secrets whose normalized form exceeds maxChunkPatternLen and sessions
-// holding more than maxChunkPatterns patterns are only checked by the exact-match and
-// wire-order checks. A call whose string data (with the egress buffer) exceeds
+// holding more than maxChunkPatterns patterns (the result is then unreadable and every
+// later sink call is denied) are only checked by the exact-match and wire-order checks. A call whose string data (with the egress buffer) exceeds
 // maxChunkFieldBytes is denied as secret_egress while any secret is being watched.
 const (
 	egressBufferBytes   = 4096
@@ -66,11 +66,20 @@ func normalizeChunk(s string) string {
 }
 
 func (w *secretSet) addChunk(p string) {
-	if len(p) > maxChunkPatternLen*2 || len(w.chunkPatterns) >= maxChunkPatterns {
+	if len(p) > maxChunkPatternLen*2 {
 		return
 	}
 	n := normalizeChunk(p)
 	if len(n) < minNormalizedSecret || len(n) > maxChunkPatternLen {
+		return
+	}
+	if _, dup := w.chunkPatterns[n]; dup {
+		return
+	}
+	if len(w.chunkPatterns) >= maxChunkPatterns {
+		// A pattern was dropped, so chunked egress of it can no longer be detected: the
+		// result is treated as unreadable (fail closed).
+		w.incomplete = true
 		return
 	}
 	if w.chunkPatterns == nil {
@@ -161,7 +170,7 @@ func newFieldIndex(fields []string) (ix *fieldIndex, complete bool) {
 		if _, dup := ix.whole[f]; dup {
 			continue
 		}
-		if budget <= 0 {
+		if len(f) > budget {
 			complete = false
 			break
 		}
