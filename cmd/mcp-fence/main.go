@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"mcp-fence/internal/audit"
@@ -95,6 +96,8 @@ func runServe(
 		fmt.Fprintf(stderr, "mcp-fence serve: load config: %v\n", err)
 		return 1
 	}
+	baseDir := configBaseDir(*configPath)
+	cfg.ResolvePaths(baseDir)
 	lock, err := lockfile.Load(*lockPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-fence serve: load lockfile: %v\n", err)
@@ -117,6 +120,7 @@ func runServe(
 		Lock:    lock,
 		Factory: factory,
 		Audit:   auditLogger,
+		BaseDir: baseDir,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-fence serve: init broker: %v\n", err)
@@ -164,7 +168,9 @@ func runPin(
 		fmt.Fprintf(stderr, "mcp-fence pin: load config: %v\n", err)
 		return 1
 	}
-	lock, err := broker.Inspect(ctx, cfg, broker.Options{Factory: factory})
+	baseDir := configBaseDir(*configPath)
+	cfg.ResolvePaths(baseDir)
+	lock, err := broker.Inspect(ctx, cfg, broker.Options{Factory: factory, BaseDir: baseDir})
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-fence pin: inspect servers: %v\n", err)
 		return 1
@@ -209,12 +215,14 @@ func runDiff(
 		fmt.Fprintf(stderr, "mcp-fence diff: load config: %v\n", err)
 		return 2
 	}
+	baseDir := configBaseDir(*configPath)
+	cfg.ResolvePaths(baseDir)
 	want, err := lockfile.Load(*lockPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-fence diff: load lockfile: %v\n", err)
 		return 2
 	}
-	got, err := broker.Inspect(ctx, cfg, broker.Options{Factory: factory})
+	got, err := broker.Inspect(ctx, cfg, broker.Options{Factory: factory, BaseDir: baseDir})
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-fence diff: inspect servers: %v\n", err)
 		return 2
@@ -227,4 +235,14 @@ func runDiff(
 	}
 	fmt.Fprintln(stdout, "no drift detected")
 	return 0
+}
+
+// configBaseDir returns the absolute directory of the configuration file.
+// Relative paths in the configuration are resolved against it, not the CWD.
+func configBaseDir(configPath string) string {
+	abs, err := filepath.Abs(configPath)
+	if err != nil {
+		abs = configPath
+	}
+	return filepath.Dir(abs)
 }

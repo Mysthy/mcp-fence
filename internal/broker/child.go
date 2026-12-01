@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"os/exec"
 	"strconv"
@@ -164,6 +165,7 @@ type childConn struct {
 
 	// Verification and cached tool state.
 	verifyExecMu sync.Mutex
+	dispatchMu   sync.Mutex
 	stateMu      sync.Mutex
 	drifted      bool
 	driftReason  string
@@ -445,6 +447,10 @@ func (cc *childConn) call(ctx context.Context, method string, params json.RawMes
 	return cc.callTracked(ctx, method, params, nil)
 }
 
+// errDispatchRefused wraps errors returned by a callTracked gate. Nothing was
+// written to the child when it is returned.
+var errDispatchRefused = errors.New("broker: dispatch refused")
+
 // callTracked allocates a child request ID, registers it via onIssued before
 // writing so concurrent notifications/cancelled can correlate it immediately,
 // and waits for the response.
@@ -453,10 +459,11 @@ func (cc *childConn) callTracked(
 	method string,
 	params json.RawMessage,
 	onIssued func(childReqID json.RawMessage),
+	gate ...func() error,
 ) (*jsonrpc.Message, error) {
 	idNum := cc.nextID.Add(1)
 	idRaw := json.RawMessage(strconv.FormatInt(idNum, 10))
-	key := string(idRaw)
+	key := canonicalIDKey(idRaw)
 
 	p := &pendingCall{ch: make(chan callResult, 1)}
 	cc.pendingMu.Lock()
@@ -478,7 +485,31 @@ func (cc *childConn) callTracked(
 		Method:  method,
 		Params:  params,
 	}
-	if err := cc.writer.Write(req); err != nil {
+	// The gate (generation check, cancellation check) runs under the same lock
+	// that serialises the child write, so a list_changed or drift that lands
+	// after the gate cannot interleave before the call is on the wire.
+	cc.dispatchMu.Lock()
+	var gateErr error
+	for _, g := range gate {
+		if g == nil {
+			continue
+		}
+		if gateErr = g(); gateErr != nil {
+			break
+		}
+	}
+	var werr error
+	if gateErr == nil {
+		werr = cc.writer.Write(req)
+	}
+	cc.dispatchMu.Unlock()
+	if gateErr != nil {
+		cc.pendingMu.Lock()
+		delete(cc.pending, key)
+		cc.pendingMu.Unlock()
+		return nil, fmt.Errorf("%w: %w", errDispatchRefused, gateErr)
+	}
+	if err := werr; err != nil {
 		cc.pendingMu.Lock()
 		delete(cc.pending, key)
 		cc.pendingMu.Unlock()
@@ -581,12 +612,38 @@ func (cc *childConn) close() {
 	})
 }
 
+// canonicalIDKey maps a JSON-RPC id to a key that is equal for equivalent
+// spellings: string escapes ("a" == "a") and numeric forms (1, 1.0, 1e0).
+// Strings and numbers never collide ("1" != 1).
 func canonicalIDKey(id json.RawMessage) string {
-	return string(bytes.TrimSpace(id))
+	raw := bytes.TrimSpace(id)
+	if len(raw) == 0 {
+		return ""
+	}
+	switch {
+	case raw[0] == '"':
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return "s:" + s
+		}
+	case raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9'):
+		if len(raw) <= 64 {
+			if exp := bytes.IndexAny(raw, "eE"); exp >= 0 {
+				if e, err := strconv.Atoi(string(bytes.TrimPrefix(raw[exp+1:], []byte("+")))); err != nil || e > 1000 || e < -1000 {
+					return "n:" + string(raw)
+				}
+			}
+			if r, ok := new(big.Rat).SetString(string(raw)); ok {
+				return "n:" + r.RatString()
+			}
+		}
+	}
+	return string(raw)
 }
 
 func isJSONRPCError(err error) bool {
 	return errors.Is(err, jsonrpc.ErrTooLarge) ||
+		errors.Is(err, jsonrpc.ErrInvalidRequest) ||
 		errors.Is(err, jsonrpc.ErrTooDeep) ||
 		errors.Is(err, jsonrpc.ErrInvalidUTF8) ||
 		errors.Is(err, jsonrpc.ErrNUL) ||

@@ -42,6 +42,23 @@ type fakeServerSpec struct {
 	activeChild    *fakeChild
 }
 
+// testEntry is a real file used as the pinned entrypoint of fake servers.
+var testEntry string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "broker-test-*")
+	if err != nil {
+		panic(err)
+	}
+	testEntry = filepath.Join(dir, "entry.bin")
+	if err := os.WriteFile(testEntry, []byte("entrypoint v1"), 0o600); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func newFakeServerSpec(toolsResult json.RawMessage) *fakeServerSpec {
 	return &fakeServerSpec{
 		toolsResult: bytes.Clone(toolsResult),
@@ -390,7 +407,7 @@ func parseAuditEvents(t *testing.T, data []byte) []audit.Event {
 
 func TestNewValidation(t *testing.T) {
 	validCfg := &config.Config{
-		Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted"}},
+		Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true}},
 	}
 	validLock := &lockfile.Lock{Version: 1, Servers: map[string]lockfile.ServerEntry{}}
 
@@ -407,7 +424,7 @@ func TestNewValidation(t *testing.T) {
 		{
 			name: "invalid config role",
 			opts: Options{
-				Config: &config.Config{Servers: []config.Server{{Name: "srv", Command: "fake", Role: "admin"}}},
+				Config: &config.Config{Servers: []config.Server{{Name: "srv", Command: "fake", Role: "admin", Entrypoint: testEntry, NoDepsLock: true}}},
 				Lock:   validLock,
 			},
 			wantErr: ErrInvalidConfig,
@@ -452,8 +469,8 @@ func TestToolPrefixingAndRouting(t *testing.T) {
 	}
 	cfg := &config.Config{
 		Servers: []config.Server{
-			{Name: "alpha", Command: "fake-alpha", Role: "trusted"},
-			{Name: "beta", Command: "fake-beta", Role: "trusted"},
+			{Name: "alpha", Command: "fake-alpha", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true},
+			{Name: "beta", Command: "fake-beta", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true},
 		},
 	}
 	lock := mustBuildLock(t, cfg, specs)
@@ -496,6 +513,11 @@ func TestToolPrefixingAndRouting(t *testing.T) {
 	resps := readAllMessages(t, &out)
 	if len(resps) != 5 {
 		t.Fatalf("got %d responses, want 5", len(resps))
+	}
+
+	// A ping may overtake queued requests, so initialize/ping may arrive in either order.
+	if string(resps[0].ID) == "2" {
+		resps[0], resps[1] = resps[1], resps[0]
 	}
 
 	// Response 0: initialize.
@@ -576,9 +598,9 @@ func TestPolicyDenyAndObserveResult(t *testing.T) {
 
 	cfg := &config.Config{
 		Servers: []config.Server{
-			{Name: "reader", Command: "fake-reader", Role: "untrusted_reader"},
-			{Name: "vault", Command: "fake-vault", Role: "sensitive_reader"},
-			{Name: "sender", Command: "fake-sender", Role: "sink"},
+			{Name: "reader", Command: "fake-reader", Role: "untrusted_reader", Entrypoint: testEntry, NoDepsLock: true},
+			{Name: "vault", Command: "fake-vault", Role: "sensitive_reader", Entrypoint: testEntry, NoDepsLock: true},
+			{Name: "sender", Command: "fake-sender", Role: "sink", Entrypoint: testEntry, NoDepsLock: true},
 		},
 		Policy: config.Policy{
 			FSRoots:      []string{allowedRoot},
@@ -716,7 +738,7 @@ func TestUnknownMethodsAndAllowlist(t *testing.T) {
 		"srv": newFakeServerSpec(json.RawMessage(`{"tools":[{"name":"echo"}]}`)),
 	}
 	cfg := &config.Config{
-		Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted"}},
+		Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true}},
 	}
 	lock := mustBuildLock(t, cfg, specs)
 
@@ -810,9 +832,9 @@ func TestLockfileDriftAtStartupBlocksCalls(t *testing.T) {
 	}
 	cfg := &config.Config{
 		Servers: []config.Server{
-			{Name: "drifted", Command: "fake", Role: "trusted"},
-			{Name: "healthy", Command: "fake", Role: "trusted"},
-			{Name: "changed", Command: "fake", Role: "trusted", Entrypoint: entryFile},
+			{Name: "drifted", Command: "fake", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true},
+			{Name: "healthy", Command: "fake", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true},
+			{Name: "changed", Command: "fake", Role: "trusted", Entrypoint: entryFile, NoDepsLock: true},
 		},
 	}
 	// Pin with v1 state.
@@ -911,7 +933,7 @@ func TestListChangedReverify(t *testing.T) {
 	spec := newFakeServerSpec(v1Tools)
 	specs := map[string]*fakeServerSpec{"srv": spec}
 	cfg := &config.Config{
-		Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted"}},
+		Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true}},
 	}
 	lock := mustBuildLock(t, cfg, specs)
 
@@ -1083,7 +1105,7 @@ func TestListChangedBlocksImmediateToolCall(t *testing.T) {
 		spec = newFakeServerSpec(v1Tools)
 		specs := map[string]*fakeServerSpec{"srv": spec}
 		cfg := &config.Config{
-			Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted"}},
+			Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true}},
 		}
 		lock := mustBuildLock(t, cfg, specs)
 
@@ -1514,7 +1536,7 @@ func TestCancelledNotificationForwarded(t *testing.T) {
 	}
 	specs := map[string]*fakeServerSpec{"srv": spec}
 	cfg := &config.Config{
-		Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted"}},
+		Servers: []config.Server{{Name: "srv", Command: "fake", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true}},
 	}
 	lock := mustBuildLock(t, cfg, specs)
 
@@ -1602,8 +1624,8 @@ func TestMalformedClientFrameAndAnnotations(t *testing.T) {
 	}
 	cfg := &config.Config{
 		Servers: []config.Server{
-			{Name: "reader", Command: "fake-reader", Role: "untrusted_reader"},
-			{Name: "helper", Command: "fake-helper", Role: "trusted"},
+			{Name: "reader", Command: "fake-reader", Role: "untrusted_reader", Entrypoint: testEntry, NoDepsLock: true},
+			{Name: "helper", Command: "fake-helper", Role: "trusted", Entrypoint: testEntry, NoDepsLock: true},
 		},
 	}
 	lock := mustBuildLock(t, cfg, specs)
@@ -1693,9 +1715,9 @@ func TestInspectDiffAndFormatServerDiffs(t *testing.T) {
 		Servers: map[string]lockfile.ServerEntry{
 			"fs": {
 				Name:             "fs",
-				EntrypointSHA256: "deadbeef",
+				EntrypointSHA256: strings.Repeat("d", 64),
 				DepsLockSHA256:   gotLock.Servers["fs"].DepsLockSHA256,
-				ToolsSHA256:      "badc0ffe",
+				ToolsSHA256:      strings.Repeat("b", 64),
 				Tools:            map[string]string{"read": "changed", "extra": "new"},
 			},
 			"added": {
@@ -1773,6 +1795,9 @@ func TestExecChildFactoryEnvFiltering(t *testing.T) {
 				Args:     []string{"-test.run=^TestExecChildFactoryHelper$"},
 				EnvAllow: []string{"GO_WANT_HELPER_PROCESS", "CUSTOM_ALLOWED"},
 				Role:     "trusted",
+
+				Entrypoint: testEntry,
+				NoDepsLock: true,
 			},
 		},
 	}

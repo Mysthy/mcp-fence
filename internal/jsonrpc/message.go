@@ -18,6 +18,9 @@ var (
 	ErrDuplicateKey = errors.New("jsonrpc: duplicate object key")
 	ErrBadVersion   = errors.New("jsonrpc: expected version 2.0")
 	ErrMalformed    = errors.New("jsonrpc: malformed message")
+	// ErrInvalidRequest marks a well-formed JSON object that is not a valid
+	// JSON-RPC request (for example a request with "id": null).
+	ErrInvalidRequest = errors.New("jsonrpc: invalid request")
 )
 
 // Limits counts bytes in the frame payload and containers including the root.
@@ -117,6 +120,10 @@ func Decode(line []byte, lim Limits) (*Message, error) {
 		}
 		if strings.IndexByte(m.Method, 0) >= 0 {
 			return nil, ErrNUL
+		}
+		if string(m.ID) == "null" {
+			// MCP forbids null request IDs, and a null ID cannot be cancelled or correlated.
+			return nil, fmt.Errorf("%w: request id must not be null", ErrInvalidRequest)
 		}
 		if m.Result != nil || fields["error"] != nil {
 			return nil, fmt.Errorf("%w: response member on request", ErrMalformed)

@@ -82,7 +82,7 @@ Broker and lockfile enforcement outside `internal/policy` (`docs/CONTRACT.md`):
 | Mechanism | Layer | Trigger |
 |---|---|---|
 | Lockfile verification (`internal/lockfile.Verify`) | `internal/broker` + `internal/lockfile` | Drift in `tools_sha256` / `tool` on startup or after `notifications/tools/list_changed` (JSON-RPC error `-32001`). |
-| Tool namespacing (`<server>__<tool>`) | `internal/broker` | Unprefixed bare tool names are not registered; every tool is routed exclusively by `<server>__<tool>` (JSON-RPC error `-32602` on unknown/unprefixed tool). |
+| Tool namespacing (`<server>__<tool>`) | `internal/broker` | Unprefixed bare tool names are not registered; every tool is routed exclusively by `<server>__<tool>` (JSON-RPC error `-32602` when no configured server matches the prefix, e.g. an unprefixed name; `-32001` `unknown_tool` when the server matches but the tool is not in its verified list). |
 
 ---
 

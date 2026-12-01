@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"unicode/utf8"
 )
 
 var ErrLockfile = errors.New("invalid or inaccessible lockfile")
+
+var digestRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type ServerEntry struct {
 	Name             string            `json:"name"`
@@ -77,6 +80,16 @@ func validateEntry(key string, entry ServerEntry) error {
 		!utf8.ValidString(entry.ToolsSHA256) {
 		return fmt.Errorf("%w: invalid Unicode in server entry", ErrLockfile)
 	}
+	if !digestRe.MatchString(entry.EntrypointSHA256) {
+		return fmt.Errorf("%w: server %q has an invalid entrypoint_sha256 (want 64 lowercase hex)", ErrLockfile, key)
+	}
+	// An empty deps digest is allowed: it records an explicit no_deps_lock opt-out.
+	if entry.DepsLockSHA256 != "" && !digestRe.MatchString(entry.DepsLockSHA256) {
+		return fmt.Errorf("%w: server %q has an invalid deps_lock_sha256 (want 64 lowercase hex)", ErrLockfile, key)
+	}
+	if !digestRe.MatchString(entry.ToolsSHA256) {
+		return fmt.Errorf("%w: server %q has an invalid tools_sha256 (want 64 lowercase hex)", ErrLockfile, key)
+	}
 	for tool, digest := range entry.Tools {
 		if tool == "" {
 			return fmt.Errorf("%w: empty tool name", ErrLockfile)
@@ -86,6 +99,9 @@ func validateEntry(key string, entry ServerEntry) error {
 		}
 		if !utf8.ValidString(tool) || !utf8.ValidString(digest) {
 			return fmt.Errorf("%w: invalid Unicode in tool entry", ErrLockfile)
+		}
+		if !digestRe.MatchString(digest) {
+			return fmt.Errorf("%w: invalid digest for tool %q (want 64 lowercase hex)", ErrLockfile, tool)
 		}
 	}
 	return nil

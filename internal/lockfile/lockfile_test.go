@@ -6,15 +6,18 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 )
 
+func hex64(c string) string { return strings.Repeat(c, 64) }
+
 func TestSaveLoad(t *testing.T) {
 	entry := ServerEntry{
-		Name: "s<&>", EntrypointSHA256: "ep", DepsLockSHA256: "deps", ToolsSHA256: "all",
-		Tools: map[string]string{"\ufb33": "bmp", "😀": "astral"},
+		Name: "s<&>", EntrypointSHA256: hex64("a"), DepsLockSHA256: hex64("b"), ToolsSHA256: hex64("c"),
+		Tools: map[string]string{"דּ": hex64("1"), "😀": hex64("2")},
 	}
-	const canonical = `{"servers":{"s<&>":{"deps_lock_sha256":"deps","entrypoint_sha256":"ep","name":"s<&>","tools":{"😀":"astral","דּ":"bmp"},"tools_sha256":"all"}},"version":1}`
+	canonical := `{"servers":{"s<&>":{"deps_lock_sha256":"` + hex64("b") + `","entrypoint_sha256":"` + hex64("a") + `","name":"s<&>","tools":{"😀":"` + hex64("2") + `","דּ":"` + hex64("1") + `"},"tools_sha256":"` + hex64("c") + `"}},"version":1}`
 	for _, tc := range []struct {
 		name     string
 		lock     *Lock
@@ -69,13 +72,13 @@ func TestSaveReplaceReadOnly(t *testing.T) {
 	lock := &Lock{
 		Version: 1,
 		Servers: map[string]ServerEntry{
-			"s": {Name: "s", EntrypointSHA256: "ep", Tools: map[string]string{"t": "h"}},
+			"s": {Name: "s", EntrypointSHA256: hex64("a"), ToolsSHA256: hex64("c"), Tools: map[string]string{"t": hex64("1")}},
 		},
 	}
 	if err := lock.Save(path); err != nil {
 		t.Fatalf("Save over read-only file failed: %v", err)
 	}
-	const want = `{"servers":{"s":{"deps_lock_sha256":"","entrypoint_sha256":"ep","name":"s","tools":{"t":"h"},"tools_sha256":""}},"version":1}`
+	want := `{"servers":{"s":{"deps_lock_sha256":"","entrypoint_sha256":"` + hex64("a") + `","name":"s","tools":{"t":"` + hex64("1") + `"},"tools_sha256":"` + hex64("c") + `"}},"version":1}`
 	data, err := os.ReadFile(path)
 	if err != nil || string(data) != want {
 		t.Fatalf("disk bytes: got %q, %v; want %q", data, err, want)
@@ -167,4 +170,36 @@ func TestSaveFailure(t *testing.T) {
 			t.Fatalf("got %v, want ErrLockfile", err)
 		}
 	})
+}
+
+func TestDigestFormatEnforced(t *testing.T) {
+	good := ServerEntry{Name: "s", EntrypointSHA256: hex64("a"), DepsLockSHA256: hex64("b"), ToolsSHA256: hex64("c"), Tools: map[string]string{"t": hex64("1")}}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ServerEntry)
+		ok     bool
+	}{
+		{"valid", func(*ServerEntry) {}, true},
+		{"deps opt-out (empty)", func(e *ServerEntry) { e.DepsLockSHA256 = "" }, true},
+		{"empty entrypoint", func(e *ServerEntry) { e.EntrypointSHA256 = "" }, false},
+		{"short entrypoint", func(e *ServerEntry) { e.EntrypointSHA256 = "deadbeef" }, false},
+		{"uppercase entrypoint", func(e *ServerEntry) { e.EntrypointSHA256 = strings.ToUpper(hex64("a")) }, false},
+		{"non-hex deps", func(e *ServerEntry) { e.DepsLockSHA256 = hex64("z") }, false},
+		{"empty tools_sha256", func(e *ServerEntry) { e.ToolsSHA256 = "" }, false},
+		{"bad tool digest", func(e *ServerEntry) { e.Tools = map[string]string{"t": "h"} }, false},
+	} {
+		e := good
+		tc.mutate(&e)
+		lock := &Lock{Version: 1, Servers: map[string]ServerEntry{"s": e}}
+		path := filepath.Join(t.TempDir(), "lock.json")
+		err := lock.Save(path)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: Save err = %v, want ok=%v", tc.name, err, tc.ok)
+		}
+		if err == nil {
+			if _, err := Load(path); err != nil {
+				t.Errorf("%s: Load: %v", tc.name, err)
+			}
+		}
+	}
 }

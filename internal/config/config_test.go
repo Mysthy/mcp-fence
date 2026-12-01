@@ -11,7 +11,7 @@ import (
 )
 
 func TestLoad(t *testing.T) {
-	const server = `{"name":"fs","command":"node","role":"trusted"}`
+	const server = `{"name":"fs","command":"node","role":"trusted","no_deps_lock":true}`
 	for _, tc := range []struct {
 		name string
 		doc  string
@@ -23,16 +23,16 @@ func TestLoad(t *testing.T) {
 		{"null", "null", false},
 		{"missing servers", "{}", false},
 		{"null servers", `{"servers":null}`, false},
-		{"invalid name", `{"servers":[{"name":"FS","command":"node","role":"trusted"}]}`, false},
+		{"invalid name", `{"servers":[{"name":"FS","command":"node","role":"trusted","no_deps_lock":true}]}`, false},
 		{"duplicate name", `{"servers":[` + server + "," + server + `]}`, false},
-		{"missing command", `{"servers":[{"name":"fs","role":"trusted"}]}`, false},
+		{"missing command", `{"servers":[{"name":"fs","role":"trusted","no_deps_lock":true}]}`, false},
 		{"unknown role", `{"servers":[{"name":"fs","command":"node","role":"reader"}]}`, false},
 		{"unknown root field", `{"servers":[],"extra":true}`, false},
-		{"unknown server field", `{"servers":[{"name":"fs","command":"node","role":"trusted","arg":[]}]}`, false},
+		{"unknown server field", `{"servers":[{"name":"fs","command":"node","role":"trusted","no_deps_lock":true,"arg":[]}]}`, false},
 		{"unknown policy field", `{"servers":[],"policy":{"env":[]}}`, false},
-		{"unknown override field", `{"servers":[` + server + `],"policy":{"tool_overrides":{"fs__read":{"role":"trusted","x":0}}}}`, false},
+		{"unknown override field", `{"servers":[` + server + `],"policy":{"tool_overrides":{"fs__read":{"role":"trusted","no_deps_lock":true,"x":0}}}}`, false},
 		{"invalid override role", `{"servers":[` + server + `],"policy":{"tool_overrides":{"fs__read":{"role":"maybe"}}}}`, false},
-		{"wrong args type", `{"servers":[{"name":"fs","command":"node","role":"trusted","args":"x"}]}`, false},
+		{"wrong args type", `{"servers":[{"name":"fs","command":"node","role":"trusted","no_deps_lock":true,"args":"x"}]}`, false},
 		{"malformed", `{"servers":[`, false},
 		{"second document", `{"servers":[]} {}`, false},
 		{"trailing garbage", `{"servers":[]} #`, false},
@@ -120,7 +120,7 @@ func TestValidate(t *testing.T) {
 		{"missing role", "a", "cmd", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{Servers: []Server{{Name: tc.server, Command: tc.command, Role: tc.role}}}
+			cfg := Config{Servers: []Server{{Name: tc.server, Command: tc.command, Role: tc.role, NoDepsLock: true}}}
 			err := cfg.Validate()
 			if (err == nil) != tc.ok || (err != nil && !errors.Is(err, ErrInvalidConfig)) {
 				t.Fatalf("Validate() = %v, want valid=%v", err, tc.ok)
@@ -130,7 +130,7 @@ func TestValidate(t *testing.T) {
 }
 
 func TestValidateToolOverrides(t *testing.T) {
-	base := []Server{{Name: "fs", Command: "node", Role: "sensitive_reader"}}
+	base := []Server{{Name: "fs", Command: "node", Role: "sensitive_reader", NoDepsLock: true}}
 	for _, tc := range []struct {
 		name      string
 		overrides map[string]ToolOverride
@@ -164,7 +164,7 @@ func TestValidateToolOverrides(t *testing.T) {
 
 func TestValidatePolicyAndServerFields(t *testing.T) {
 	validServer := func() Server {
-		return Server{Name: "fs", Command: "node", Role: "trusted"}
+		return Server{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true}
 	}
 	for _, tc := range []struct {
 		name string
@@ -211,29 +211,29 @@ func TestValidatePolicyAndServerFields(t *testing.T) {
 		{"allowed_hosts ipv6 zone", Config{Servers: []Server{validServer()}, Policy: Policy{AllowedHosts: []string{"fe80::1%eth0"}}}, false},
 		{"allowed_hosts NUL", Config{Servers: []Server{validServer()}, Policy: Policy{AllowedHosts: []string{"example.org\x00"}}}, false},
 		// env_allow (server and policy)
-		{"env_allow valid", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", EnvAllow: []string{"LANG", "_PRIVATE_1"}}}, Policy: Policy{EnvAllow: []string{"TZ", "AWS_REGION"}}}, true},
-		{"server env_allow empty", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", EnvAllow: []string{""}}}}, false},
-		{"server env_allow equals", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", EnvAllow: []string{"FOO=BAR"}}}}, false},
-		{"server env_allow wildcard", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", EnvAllow: []string{"*"}}}}, false},
-		{"server env_allow prefix wildcard", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", EnvAllow: []string{"AWS_*"}}}}, false},
-		{"server env_allow NUL", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", EnvAllow: []string{"FOO\x00"}}}}, false},
+		{"env_allow valid", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true, EnvAllow: []string{"LANG", "_PRIVATE_1"}}}, Policy: Policy{EnvAllow: []string{"TZ", "AWS_REGION"}}}, true},
+		{"server env_allow empty", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true, EnvAllow: []string{""}}}}, false},
+		{"server env_allow equals", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true, EnvAllow: []string{"FOO=BAR"}}}}, false},
+		{"server env_allow wildcard", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true, EnvAllow: []string{"*"}}}}, false},
+		{"server env_allow prefix wildcard", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true, EnvAllow: []string{"AWS_*"}}}}, false},
+		{"server env_allow NUL", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true, EnvAllow: []string{"FOO\x00"}}}}, false},
 		{"policy env_allow empty", Config{Servers: []Server{validServer()}, Policy: Policy{EnvAllow: []string{""}}}, false},
 		{"policy env_allow equals", Config{Servers: []Server{validServer()}, Policy: Policy{EnvAllow: []string{"="}}}, false},
 		{"policy env_allow wildcard", Config{Servers: []Server{validServer()}, Policy: Policy{EnvAllow: []string{"*_TOKEN"}}}, false},
 		{"policy env_allow NUL", Config{Servers: []Server{validServer()}, Policy: Policy{EnvAllow: []string{"TZ\x00"}}}, false},
 		{"policy env_allow newline", Config{Servers: []Server{validServer()}, Policy: Policy{EnvAllow: []string{"TZ\n"}}}, false},
 		// command, args, entrypoint, deps_lock NUL/control
-		{"command NUL", Config{Servers: []Server{{Name: "fs", Command: "node\x00", Role: "trusted"}}}, false},
-		{"command control", Config{Servers: []Server{{Name: "fs", Command: "node\n", Role: "trusted"}}}, false},
-		{"command DEL", Config{Servers: []Server{{Name: "fs", Command: "node\x7f", Role: "trusted"}}}, false},
-		{"command C1", Config{Servers: []Server{{Name: "fs", Command: "node\u009b", Role: "trusted"}}}, false},
-		{"args empty string allowed", Config{Servers: []Server{{Name: "fs", Command: "node", Args: []string{"--prefix", ""}, Role: "trusted"}}}, true},
-		{"args NUL", Config{Servers: []Server{{Name: "fs", Command: "node", Args: []string{"a\x00b"}, Role: "trusted"}}}, false},
-		{"args control", Config{Servers: []Server{{Name: "fs", Command: "node", Args: []string{"a\x1bb"}, Role: "trusted"}}}, false},
-		{"args C1", Config{Servers: []Server{{Name: "fs", Command: "node", Args: []string{"a\u0085b"}, Role: "trusted"}}}, false},
-		{"entrypoint blank", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", Entrypoint: "   "}}}, false},
-		{"entrypoint NUL", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", Entrypoint: "index.js\x00"}}}, false},
-		{"entrypoint control", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", Entrypoint: "index.js\n"}}}, false},
+		{"command NUL", Config{Servers: []Server{{Name: "fs", Command: "node\x00", Role: "trusted", NoDepsLock: true}}}, false},
+		{"command control", Config{Servers: []Server{{Name: "fs", Command: "node\n", Role: "trusted", NoDepsLock: true}}}, false},
+		{"command DEL", Config{Servers: []Server{{Name: "fs", Command: "node\x7f", Role: "trusted", NoDepsLock: true}}}, false},
+		{"command C1", Config{Servers: []Server{{Name: "fs", Command: "node\u009b", Role: "trusted", NoDepsLock: true}}}, false},
+		{"args empty string allowed", Config{Servers: []Server{{Name: "fs", Command: "node", Args: []string{"--prefix", ""}, Role: "trusted", NoDepsLock: true}}}, true},
+		{"args NUL", Config{Servers: []Server{{Name: "fs", Command: "node", Args: []string{"a\x00b"}, Role: "trusted", NoDepsLock: true}}}, false},
+		{"args control", Config{Servers: []Server{{Name: "fs", Command: "node", Args: []string{"a\x1bb"}, Role: "trusted", NoDepsLock: true}}}, false},
+		{"args C1", Config{Servers: []Server{{Name: "fs", Command: "node", Args: []string{"a\u0085b"}, Role: "trusted", NoDepsLock: true}}}, false},
+		{"entrypoint blank", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true, Entrypoint: "   "}}}, false},
+		{"entrypoint NUL", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true, Entrypoint: "index.js\x00"}}}, false},
+		{"entrypoint control", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true, Entrypoint: "index.js\n"}}}, false},
 		{"deps_lock blank", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", DepsLock: "   "}}}, false},
 		{"deps_lock NUL", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", DepsLock: "lock.json\x00"}}}, false},
 		{"deps_lock control", Config{Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", DepsLock: "lock.json\r"}}}, false},
@@ -248,7 +248,7 @@ func TestValidatePolicyAndServerFields(t *testing.T) {
 }
 
 func TestLoadSizeCap(t *testing.T) {
-	prefix := `{"servers":[{"name":"fs","command":"node","role":"trusted"}]}`
+	prefix := `{"servers":[{"name":"fs","command":"node","role":"trusted","no_deps_lock":true}]}`
 	exact := prefix + strings.Repeat(" ", maxConfigBytes-len(prefix))
 	if len(exact) != maxConfigBytes {
 		t.Fatalf("test setup error: len = %d", len(exact))
@@ -291,16 +291,16 @@ func TestLoadDuplicateAndCaseFoldedKeys(t *testing.T) {
 		{"unicode folded duplicate root key", `{"servers":[],"\u017fervers":[]}`, false},
 		{"single case-folded root key", `{"Servers":[]}`, false},
 		{"single unicode folded root key", `{"\u017fervers":[]}`, false},
-		{"duplicate server role", `{"servers":[{"name":"fs","command":"node","role":"sink","role":"trusted"}]}`, false},
+		{"duplicate server role", `{"servers":[{"name":"fs","command":"node","role":"sink","role":"trusted","no_deps_lock":true}]}`, false},
 		{"case-folded duplicate server role", `{"servers":[{"name":"fs","command":"node","role":"sink","Role":"trusted"}]}`, false},
 		{"escaped duplicate server role", `{"servers":[{"name":"fs","command":"node","role":"sink","\u0072ole":"trusted"}]}`, false},
 		{"single case-folded server role", `{"servers":[{"name":"fs","command":"node","Role":"trusted"}]}`, false},
-		{"unicode kelvin duplicate server key", `{"servers":[{"name":"fs","command":"node","role":"trusted","deps_lock":"a","deps_loc\u212a":"b"}]}`, false},
+		{"unicode kelvin duplicate server key", `{"servers":[{"name":"fs","command":"node","role":"trusted","no_deps_lock":true,"deps_lock":"a","deps_loc\u212a":"b"}]}`, false},
 		{"case-folded duplicate policy key", `{"servers":[],"policy":{"fs_roots":["."],"FS_ROOTS":["/"]}}`, false},
-		{"duplicate tool override key", `{"servers":[{"name":"fs","command":"node","role":"trusted"}],"policy":{"tool_overrides":{"fs__read":{"role":"sink"},"fs__read":{"role":"trusted"}}}}`, false},
-		{"case-folded duplicate tool override key", `{"servers":[{"name":"fs","command":"node","role":"trusted"}],"policy":{"tool_overrides":{"fs__read":{"role":"sink"},"FS__READ":{"role":"trusted"}}}}`, false},
-		{"case-folded duplicate override role", `{"servers":[{"name":"fs","command":"node","role":"trusted"}],"policy":{"tool_overrides":{"fs__read":{"role":"sink","Role":"trusted"}}}}`, false},
-		{"valid camelCase tool override key", `{"servers":[{"name":"fs","command":"node","role":"trusted"}],"policy":{"tool_overrides":{"fs__readFile":{"role":"sink"}}}}`, true},
+		{"duplicate tool override key", `{"servers":[{"name":"fs","command":"node","role":"trusted","no_deps_lock":true}],"policy":{"tool_overrides":{"fs__read":{"role":"sink"},"fs__read":{"role":"trusted"}}}}`, false},
+		{"case-folded duplicate tool override key", `{"servers":[{"name":"fs","command":"node","role":"trusted","no_deps_lock":true}],"policy":{"tool_overrides":{"fs__read":{"role":"sink"},"FS__READ":{"role":"trusted"}}}}`, false},
+		{"case-folded duplicate override role", `{"servers":[{"name":"fs","command":"node","role":"trusted","no_deps_lock":true}],"policy":{"tool_overrides":{"fs__read":{"role":"sink","Role":"trusted"}}}}`, false},
+		{"valid camelCase tool override key", `{"servers":[{"name":"fs","command":"node","role":"trusted","no_deps_lock":true}],"policy":{"tool_overrides":{"fs__readFile":{"role":"sink"}}}}`, true},
 		{"excessive nesting depth", strings.Repeat("[", 70) + strings.Repeat("]", 70), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -317,5 +317,48 @@ func TestLoadDuplicateAndCaseFoldedKeys(t *testing.T) {
 				t.Fatalf("Load() = (%v, %v), want ErrInvalidConfig", got, err)
 			}
 		})
+	}
+}
+
+func TestDepsLockRequiredUnlessOptedOut(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		srv  Server
+		ok   bool
+	}{
+		{"missing deps_lock", Server{Name: "fs", Command: "node", Role: "trusted"}, false},
+		{"deps_lock set", Server{Name: "fs", Command: "node", Role: "trusted", DepsLock: "package-lock.json"}, true},
+		{"explicit opt-out", Server{Name: "fs", Command: "node", Role: "trusted", NoDepsLock: true}, true},
+		{"both set", Server{Name: "fs", Command: "node", Role: "trusted", DepsLock: "x", NoDepsLock: true}, false},
+	} {
+		err := (&Config{Servers: []Server{tc.srv}}).Validate()
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: Validate() = %v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
+}
+
+func TestResolvePathsAgainstBaseDir(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "conf")
+	abs := filepath.Join(t.TempDir(), "abs")
+	cfg := &Config{
+		Servers: []Server{{Name: "fs", Command: "node", Role: "trusted", Entrypoint: "bin/server.js", DepsLock: "package-lock.json"}},
+		Policy:  Policy{FSRoots: []string{"workspace", abs}, ProtectedPaths: []string{"workspace/private"}},
+	}
+	cfg.ResolvePaths(base)
+	if got, want := cfg.Servers[0].Entrypoint, filepath.Join(base, "bin", "server.js"); got != want {
+		t.Errorf("entrypoint = %q, want %q", got, want)
+	}
+	if got, want := cfg.Servers[0].DepsLock, filepath.Join(base, "package-lock.json"); got != want {
+		t.Errorf("deps_lock = %q, want %q", got, want)
+	}
+	if got, want := cfg.Policy.FSRoots[0], filepath.Join(base, "workspace"); got != want {
+		t.Errorf("fs_roots[0] = %q, want %q", got, want)
+	}
+	if cfg.Policy.FSRoots[1] != abs {
+		t.Errorf("absolute fs_root changed: %q", cfg.Policy.FSRoots[1])
+	}
+	if got, want := cfg.Policy.ProtectedPaths[0], filepath.Join(base, "workspace", "private"); got != want {
+		t.Errorf("protected_paths[0] = %q, want %q", got, want)
 	}
 }

@@ -7,8 +7,8 @@
 ### What `mcp-fence` stops
 
 - **Tool rug-pull & shadowing:** Pins each server's `tools/list` payload (aggregate `tools_sha256` and per-tool `tools[<name>]` using RFC 8785 JCS canonicalization) alongside SHA-256 digests of `entrypoint` and `deps_lock` in `mcp.lock.json`. Verifies on startup (`lockfile/verify`) and re-verifies on `notifications/tools/list_changed`; drift is sticky for the session, omits the server's tools, and denies `tools/call` with `lockfile_drift` (`-32001`). Mandatory `<server>__<tool>` namespacing prevents one server from shadowing another's tool names (`unknown_tool`).
-- **Cross-server exfiltration:** Tracks session taint by origin server. Calling an `untrusted_reader` (or a tool advertising `openWorldHint: true`) taints the session with that server; subsequent calls to a `sink` (or a tool with `destructiveHint: true`, `openWorldHint: true`, or `readOnlyHint: false`) on a *different* server are denied with `cross_server_taint` (`-32001`), even to allowlisted hosts.
-- **Encoded secret egress:** Any string (`len >= 8`) returned by a `sensitive_reader` tool or a read matching `policy.protected_paths` (including individual lines, `KEY=VALUE` values, whitespace tokens, and nested JSON strings up to depth 4) enters the session watchset. Later calls whose arguments or keys contain a watched value—literal, Base64 (standard or URL-safe, padded or unpadded, across all 3 byte alignments), hex (case-insensitive), URL percent-encoded (up to 3 rounds), JSON `\uXXXX`-escaped, nested JSON, or split across fields—are denied with `secret_egress` (`-32001`). Unreadable sensitive responses also fail closed.
+- **Cross-server exfiltration:** Tracks session taint by origin server. Calling an `untrusted_reader` (or a tool advertising `openWorldHint: true`) taints the session with that server. A call counts as a sink when its role is `sink` or `untrusted_reader`, when the tool advertises `destructiveHint: true`, `openWorldHint: true` or `readOnlyHint: false`, or when any argument is a URL, host or host:port. A sink call on a *different* server than the taint origin is denied with `cross_server_taint` (`-32001`), even to allowlisted hosts.
+- **Encoded secret egress:** Any string (`len >= 8`) returned by a `sensitive_reader` tool or a read matching `policy.protected_paths` (including individual lines, `KEY=VALUE` values, whitespace tokens, and nested JSON strings up to depth 4) enters the session watchset. Later calls whose arguments or keys contain a watched value—literal, Base64 (standard or URL-safe, padded or unpadded, across all 3 byte alignments), hex (case-insensitive), URL percent-encoded (decoded repeatedly to a fixed point, at most 16 rounds; a string still changing after that is treated as carrying a secret), JSON `\uXXXX`-escaped, nested JSON, or split across fields—are denied with `secret_egress` (`-32001`). Unreadable sensitive responses also fail closed.
 - **Ambient env credential theft:** Child servers are spawned directly via `exec.Command` (no shell) with `config.FilterEnv`, keeping only `PATH`, `SYSTEMROOT`, `TEMP`, `TMP`, `HOME`, and `USERPROFILE` plus exact-match names in `policy.env_allow` or a server's `env_allow`. Ambient `AWS_*`, `GITHUB_TOKEN`, `*_TOKEN`, `*_SECRET`, and `*_KEY` variables are dropped by default.
 - **Path, host, and protocol abuse:** Path arguments resolve symlinks component-by-component before `..` (rejecting UNC, device, drive-relative, and 8.3 short-name bypasses) and must fall under `policy.fs_roots` (`path_outside_roots`). URL arguments must use `http`/`https` without userinfo or backslashes and match `policy.allowed_hosts` by exact normalized host and port (`host_not_allowed`). Strict JSON-RPC 2.0 framing rejects frames `> 1 MiB`, nesting depth `> 64`, invalid UTF-8/unpaired surrogates, NUL bytes, duplicate keys (`invalid_frame`), disallowed methods (`method_not_allowed`, `-32601`), and server-initiated requests (`server_request_blocked`).
 
@@ -106,7 +106,16 @@ For runnable offline walkthroughs of the rug-pull and cross-server exfiltration 
 
 Each line in `--audit audit.jsonl` is one JSON object (`internal/audit.Event`). Raw tool arguments and secrets are never logged—only `args_sha`, the first 16 lowercase hex characters of `SHA-256(arguments)` (sample timestamp and fingerprint below):
 
-```json
+```
+
+Configuration rules:
+
+- Relative `fs_roots`, `protected_paths`, `entrypoint` and `deps_lock` are resolved against the directory of the config file, not the working directory. `command` is not rewritten (it is looked up on `PATH` or relative to the working directory, as usual).
+- `deps_lock` is required for every server. A server with no dependency lockfile must say so with `"no_deps_lock": true` (it is then pinned with an empty dependency digest). Setting both is an error.
+- `entrypoint` is optional: when omitted, the resolved `command` binary is hashed instead, so a swapped executable still shows up as drift.
+- Lockfile digests must be 64 lowercase hex characters (`deps_lock_sha256` may be empty only for `no_deps_lock` servers).
+- If an audit write fails, the broker prints the error on stderr and denies every further `tools/call` (`audit_failure`).
+- JSON-RPC requests with `"id": null` are rejected with `-32600`.json
 {"time":"2026-11-30T12:00:00.123456Z","rpc_id":"3","server":"fakefetch","tool":"get","method":"tools/call","decision":"blocked","rule":"cross_server_taint","reason":"sink is on a different server from untrusted data","args_sha":"a3f1c8d04b92e710"}
 ```
 

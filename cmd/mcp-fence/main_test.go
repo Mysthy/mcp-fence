@@ -120,6 +120,7 @@ func writeTestConfig(t *testing.T, dir string, entryPath string) string {
 				Command:    "fake-alpha",
 				Role:       "trusted",
 				Entrypoint: entryPath,
+				NoDepsLock: true,
 			},
 		},
 	}
@@ -259,5 +260,49 @@ func TestCLIUsageErrors(t *testing.T) {
 				t.Fatalf("run(%v) = %d, want %d (stderr=%s)", tc.args, got, tc.wantCode, stderr.String())
 			}
 		})
+	}
+}
+
+// Finding 8: relative entrypoint/deps_lock/fs_roots resolve against the config
+// file's directory, not the process working directory.
+func TestCLIResolvesPathsAgainstConfigDir(t *testing.T) {
+	dir := t.TempDir()
+	confDir := filepath.Join(dir, "conf")
+	if err := os.MkdirAll(filepath.Join(confDir, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, "bin", "entry.js"), []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, "deps.lock"), []byte("deps"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(confDir, "servers.json")
+	doc := `{"servers":[{"name":"alpha","command":"fake-alpha","role":"trusted","entrypoint":"bin/entry.js","deps_lock":"deps.lock"}],` +
+		`"policy":{"fs_roots":["workspace"],"protected_paths":["workspace/private"]}}`
+	if err := os.WriteFile(cfgPath, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, "mcp.lock.json")
+	factory := &cliFakeFactory{tools: map[string]json.RawMessage{"alpha": json.RawMessage(`{"tools":[]}`)}}
+
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"pin", "--config", cfgPath, "--lock", lockPath}, strings.NewReader(""), &stdout, &stderr, factory); code != 0 {
+		t.Fatalf("pin exit code = %d (stderr=%s)", code, stderr.String())
+	}
+	lock, err := lockfile.Load(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lock.Servers["alpha"].EntrypointSHA256 == "" || lock.Servers["alpha"].DepsLockSHA256 == "" {
+		t.Fatalf("relative paths were not hashed: %+v", lock.Servers["alpha"])
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(context.Background(), []string{"diff", "--config", cfgPath, "--lock", lockPath}, strings.NewReader(""), &stdout, &stderr, factory); code != 0 {
+		t.Fatalf("diff exit code = %d (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
+	}
+	if got, want := configBaseDir(cfgPath), confDir; got != want {
+		t.Fatalf("configBaseDir = %q, want %q", got, want)
 	}
 }

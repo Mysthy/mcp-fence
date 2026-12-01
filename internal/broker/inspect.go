@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -194,16 +195,46 @@ func resolveConfigPath(baseDir, path string) string {
 	return filepath.Join(baseDir, path)
 }
 
+// resolveCommandBinary finds the executable that will actually be spawned.
+// Commands containing a path separator are tried as given (relative to the
+// process CWD, as exec does) and then relative to baseDir; bare names use PATH.
+func resolveCommandBinary(baseDir, command string) (string, error) {
+	if strings.ContainsAny(command, `/\`) {
+		if p, err := exec.LookPath(command); err == nil {
+			return p, nil
+		}
+		if r := resolveConfigPath(baseDir, command); r != command {
+			if p, err := exec.LookPath(r); err == nil {
+				return p, nil
+			}
+		}
+	}
+	return exec.LookPath(command)
+}
+
 func buildServerEntry(baseDir string, srv config.Server, rawTools json.RawMessage) (lockfile.ServerEntry, []cachedTool, error) {
 	entry := lockfile.ServerEntry{
 		Name: srv.Name,
 	}
-	if srv.Entrypoint != "" {
-		sum, err := lockfile.HashFile(resolveConfigPath(baseDir, srv.Entrypoint))
+	entrypoint := resolveConfigPath(baseDir, srv.Entrypoint)
+	if srv.Entrypoint == "" {
+		// No explicit entrypoint: pin the resolved command binary instead so a
+		// swapped executable still causes drift.
+		bin, err := resolveCommandBinary(baseDir, srv.Command)
+		if err != nil {
+			return lockfile.ServerEntry{}, nil, fmt.Errorf("resolve command for %s: %w", srv.Name, err)
+		}
+		entrypoint = bin
+	}
+	{
+		sum, err := lockfile.HashFile(entrypoint)
 		if err != nil {
 			return lockfile.ServerEntry{}, nil, fmt.Errorf("hash entrypoint for %s: %w", srv.Name, err)
 		}
 		entry.EntrypointSHA256 = sum
+	}
+	if srv.DepsLock == "" && !srv.NoDepsLock {
+		return lockfile.ServerEntry{}, nil, fmt.Errorf("server %s requires deps_lock or no_deps_lock", srv.Name)
 	}
 	if srv.DepsLock != "" {
 		sum, err := lockfile.HashFile(resolveConfigPath(baseDir, srv.DepsLock))

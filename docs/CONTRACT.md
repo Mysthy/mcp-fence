@@ -16,7 +16,7 @@ Read docs/PLAN.md (section "Итоговый план") for the product. This fi
 - `func Decode(line []byte, lim Limits) (*Message, error)`: rejects oversize, depth overflow, invalid UTF-8, NUL bytes, **duplicate object keys at any depth**, non-"2.0" version. Sentinels: `ErrTooLarge, ErrTooDeep, ErrInvalidUTF8, ErrNUL, ErrDuplicateKey, ErrBadVersion, ErrMalformed`.
 - `func Encode(m *Message) ([]byte, error)`: canonical re-serialization (no trailing newline).
 - `type Reader` (`NewReader(io.Reader, Limits)`, `Read() (*Message, error)`) for newline-delimited frames; `type Writer` (`NewWriter(io.Writer)`, `Write(*Message) error`, goroutine-safe).
-- `func NewErrorResponse(id json.RawMessage, code int, msg string) *Message`. Code for policy deny: `-32001`.
+- `func NewErrorResponse(id json.RawMessage, code int, msg string) *Message`. Code for policy deny: `-32001`. Requests with `"id": null` fail decoding with `ErrInvalidRequest` (broker replies `-32600`). Sink conditions (`internal/policy`): role `sink` or `untrusted_reader`, annotations `destructiveHint`/`openWorldHint` true or `readOnlyHint` false, or any URL/host/host:port argument.
 - Fuzz: `FuzzDecode`.
 
 ## internal/lockfile
@@ -27,8 +27,8 @@ Read docs/PLAN.md (section "Итоговый план") for the product. This fi
 - `func Verify(want, got ServerEntry) []Drift` where `type Drift struct { Field, Tool, Want, Got string }`; `func FormatDiff([]Drift) string` (human-readable, stable order). Empty slice = ok.
 
 ## internal/config
-- JSON file `servers.json`: `{ "servers": [ { "name", "command", "args", "env_allow": [], "role": "trusted|untrusted_reader|sink|sensitive_reader", "entrypoint", "deps_lock" } ], "policy": { "fs_roots": [], "allowed_hosts": [], "protected_paths": [], "env_allow": [] , "tool_overrides": { "<server>__<tool>": { "role": "..." } } } }`.
-- `type Config`, `Load(path) (*Config, error)`, `Validate() error` (unique names matching `^[a-z0-9_-]{1,32}$` and not containing `"__"`, command required, known roles).
+- JSON file `servers.json`: `{ "servers": [ { "name", "command", "args", "env_allow": [], "role": "trusted|untrusted_reader|sink|sensitive_reader", "entrypoint", "deps_lock", "no_deps_lock" } ], "policy": { "fs_roots": [], "allowed_hosts": [], "protected_paths": [], "env_allow": [] , "tool_overrides": { "<server>__<tool>": { "role": "..." } } } }`.
+- `type Config`, `Load(path) (*Config, error)`, `Validate() error` (`deps_lock` required unless `no_deps_lock: true`; unique names matching `^[a-z0-9_-]{1,32}$` and not containing `"__"`, command required, known roles). `ResolvePaths(baseDir)` makes relative `fs_roots`, `protected_paths`, `entrypoint` and `deps_lock` absolute against the config file directory; the CLI calls it before building the broker. `entrypoint` empty means the resolved `command` binary is hashed. Lockfile digests must match `^[0-9a-f]{64}$`.
 - `func FilterEnv(environ []string, allow []string) []string`: keep only allowlisted names (case-insensitive on Windows), always keep `PATH, SYSTEMROOT, TEMP, TMP, HOME, USERPROFILE`; always drop `AWS_*`, `GITHUB_TOKEN`, `*_TOKEN`, `*_SECRET`, `*_KEY` unless explicitly allowlisted by exact name.
 
 ## internal/policy

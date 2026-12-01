@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -41,6 +42,9 @@ type Server struct {
 	Role       string   `json:"role"`
 	Entrypoint string   `json:"entrypoint"`
 	DepsLock   string   `json:"deps_lock"`
+	// NoDepsLock explicitly opts out of dependency pinning. Without it,
+	// deps_lock is required so a server cannot swap its dependencies silently.
+	NoDepsLock bool `json:"no_deps_lock"`
 }
 
 type Policy struct {
@@ -93,6 +97,33 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+// ResolvePaths rewrites relative fs_roots, protected_paths, entrypoint and
+// deps_lock entries to be relative to baseDir (normally the directory of the
+// configuration file) so behaviour does not depend on the process CWD.
+// Absolute paths and empty entries are left untouched. It is a no-op for an
+// empty baseDir.
+func (c *Config) ResolvePaths(baseDir string) {
+	if c == nil || baseDir == "" {
+		return
+	}
+	join := func(p string) string {
+		if p == "" || filepath.IsAbs(p) {
+			return p
+		}
+		return filepath.Join(baseDir, p)
+	}
+	for i := range c.Servers {
+		c.Servers[i].Entrypoint = join(c.Servers[i].Entrypoint)
+		c.Servers[i].DepsLock = join(c.Servers[i].DepsLock)
+	}
+	for i, p := range c.Policy.FSRoots {
+		c.Policy.FSRoots[i] = join(p)
+	}
+	for i, p := range c.Policy.ProtectedPaths {
+		c.Policy.ProtectedPaths[i] = join(p)
+	}
+}
+
 // Validate checks server identities, executable inputs, policy targets, and configured roles.
 func (c *Config) Validate() error {
 	if c == nil || c.Servers == nil {
@@ -128,6 +159,12 @@ func (c *Config) Validate() error {
 		}
 		if s.DepsLock != "" && (strings.TrimSpace(s.DepsLock) == "" || hasControl(s.DepsLock)) {
 			return fmt.Errorf("%w: server %q has an invalid deps_lock", ErrInvalidConfig, s.Name)
+		}
+		if s.DepsLock == "" && !s.NoDepsLock {
+			return fmt.Errorf("%w: server %q requires deps_lock (or \"no_deps_lock\": true to opt out explicitly)", ErrInvalidConfig, s.Name)
+		}
+		if s.DepsLock != "" && s.NoDepsLock {
+			return fmt.Errorf("%w: server %q sets both deps_lock and no_deps_lock", ErrInvalidConfig, s.Name)
 		}
 	}
 	for i, root := range c.Policy.FSRoots {
@@ -370,7 +407,7 @@ func nextObjectFieldSchema(schema jsonSchema, key string) (jsonSchema, bool) {
 		}
 	case schemaServer:
 		switch key {
-		case "name", "command", "args", "env_allow", "role", "entrypoint", "deps_lock":
+		case "name", "command", "args", "env_allow", "role", "entrypoint", "deps_lock", "no_deps_lock":
 			return schemaAny, true
 		default:
 			return schemaAny, false

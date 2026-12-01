@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mcp-fence/internal/audit"
@@ -40,6 +41,9 @@ var (
 	ErrHandshake     = errors.New("broker: child handshake failed")
 	ErrLockfileDrift = errors.New("broker: lockfile drift detected")
 	ErrProtocol      = errors.New("broker: protocol error")
+
+	errGenerationChanged = errors.New("tool list generation changed before dispatch")
+	errRequestCancelled  = errors.New("request cancelled before dispatch")
 )
 
 // Options configures a Broker instance or Inspect run.
@@ -55,6 +59,19 @@ type Options struct {
 	CallTimeout   time.Duration
 	ClientName    string
 	ClientVersion string
+	// Stderr receives operational errors such as audit write failures.
+	// Defaults to os.Stderr.
+	Stderr io.Writer
+}
+
+// maxTrackedRequests bounds the set of client request IDs that can still be
+// cancelled. It exceeds the capacity of the work queue plus the request being
+// handled, so tracking cannot grow beyond what the reader can hold.
+const maxTrackedRequests = 128
+
+type reqState struct {
+	refs      int
+	cancelled bool
 }
 
 type inFlightCall struct {
@@ -87,6 +104,15 @@ type Broker struct {
 
 	inFlightMu sync.Mutex
 	inFlight   map[string]*inFlightCall
+
+	// reqMu guards tracked: client requests that were read but not yet
+	// answered, with a flag set by notifications/cancelled.
+	reqMu   sync.Mutex
+	tracked map[string]*reqState
+
+	queued      atomic.Int64 // messages enqueued but not yet fully handled
+	stderr      io.Writer
+	auditFailed atomic.Bool
 }
 
 // New validates options and builds a ready-to-serve Broker.
@@ -133,7 +159,14 @@ func New(opts Options) (*Broker, error) {
 		clientVersion = defaultClientVersion
 	}
 
+	stderr := opts.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+
 	return &Broker{
+		stderr:        stderr,
+		tracked:       make(map[string]*reqState),
 		cfg:           opts.Config,
 		lock:          opts.Lock,
 		factory:       factory,
@@ -187,6 +220,7 @@ func (b *Broker) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 				return
 			}
 			b.handleMessage(serveCtx, writer, msg)
+			b.queued.Add(-1)
 		}
 	}()
 
@@ -212,6 +246,17 @@ func (b *Broker) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			b.handleCancelled(msg)
 			continue
 		}
+		if msg.IsRequest() && msg.Method == "ping" && b.queued.Load() > 0 {
+			// ping is trivial and must not wait behind a slow tools/call. When
+			// nothing is queued it takes the normal path so responses stay in
+			// request order.
+			b.handlePing(writer, msg)
+			continue
+		}
+		if msg.IsRequest() {
+			b.trackRequest(msg.ID)
+		}
+		b.queued.Add(1)
 		select {
 		case workCh <- msg:
 		case <-serveCtx.Done():
@@ -393,6 +438,24 @@ func (b *Broker) handleInvalidFrame(writer *jsonrpc.Writer, err error) {
 }
 
 func (b *Broker) handleMessage(ctx context.Context, writer *jsonrpc.Writer, msg *jsonrpc.Message) {
+	if msg.IsRequest() {
+		key := canonicalIDKey(msg.ID)
+		defer b.untrackRequest(key)
+		if b.isCancelled(key) {
+			// The client cancelled this request while it was still queued:
+			// do not dispatch it and send no response.
+			b.counters.Processed.Add(1)
+			b.counters.Skipped.Add(1)
+			b.logAudit(audit.Event{
+				RPCID:    formatRPCID(msg.ID),
+				Method:   msg.Method,
+				Decision: "skipped",
+				Rule:     "cancelled",
+				Reason:   "request cancelled by client before dispatch",
+			})
+			return
+		}
+	}
 	if msg.IsResponse() {
 		b.counters.Processed.Add(1)
 		b.counters.Skipped.Add(1)
@@ -582,6 +645,9 @@ func (b *Broker) handleCancelled(msg *jsonrpc.Message) {
 	}
 
 	key := canonicalIDKey(reqID)
+	// Mark first: a request still queued, or one between its gate check and
+	// the child write, observes the flag before it can be dispatched.
+	b.markCancelled(key)
 	b.inFlightMu.Lock()
 	flight := b.inFlight[key]
 	b.inFlightMu.Unlock()
@@ -595,8 +661,52 @@ func (b *Broker) handleCancelled(msg *jsonrpc.Message) {
 	}
 	fwd["requestId"] = bytes.Clone(flight.childReqID)
 	if raw, err := json.Marshal(fwd); err == nil {
+		// Serialise with dispatch so the cancel cannot overtake the request
+		// it refers to on the child's stdin.
+		flight.child.dispatchMu.Lock()
 		_ = flight.child.notify("notifications/cancelled", raw)
+		flight.child.dispatchMu.Unlock()
 	}
+}
+
+func (b *Broker) trackRequest(id json.RawMessage) {
+	key := canonicalIDKey(id)
+	b.reqMu.Lock()
+	defer b.reqMu.Unlock()
+	if st, ok := b.tracked[key]; ok {
+		st.refs++
+		return
+	}
+	if len(b.tracked) >= maxTrackedRequests {
+		return // bounded: such a request simply cannot be cancelled early
+	}
+	b.tracked[key] = &reqState{refs: 1}
+}
+
+func (b *Broker) untrackRequest(key string) {
+	b.reqMu.Lock()
+	defer b.reqMu.Unlock()
+	if st, ok := b.tracked[key]; ok {
+		st.refs--
+		if st.refs <= 0 {
+			delete(b.tracked, key)
+		}
+	}
+}
+
+func (b *Broker) markCancelled(key string) {
+	b.reqMu.Lock()
+	defer b.reqMu.Unlock()
+	if st, ok := b.tracked[key]; ok {
+		st.cancelled = true
+	}
+}
+
+func (b *Broker) isCancelled(key string) bool {
+	b.reqMu.Lock()
+	defer b.reqMu.Unlock()
+	st, ok := b.tracked[key]
+	return ok && st.cancelled
 }
 
 func (b *Broker) handleToolsList(ctx context.Context, writer *jsonrpc.Writer, msg *jsonrpc.Message) {
@@ -710,6 +820,16 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 	}
 
 	rpcID := formatRPCID(msg.ID)
+	if b.auditFailed.Load() {
+		b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
+			RPCID:    rpcID,
+			Method:   msg.Method,
+			Decision: "blocked",
+			Rule:     "audit_failure",
+			Reason:   "audit log write failed earlier; tool calls are denied",
+		}, nil, "policy denied (audit_failure): audit log is unavailable")
+		return
+	}
 	if len(msg.Params) == 0 {
 		b.rejectToolCall(writer, msg.ID, CodeInvalidParams, audit.Event{
 			RPCID:    rpcID,
@@ -776,9 +896,23 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 	}
 
 	var (
-		pcall  policy.Call
-		fwdRaw json.RawMessage
+		pcall      policy.Call
+		fwdRaw     json.RawMessage
+		childResp  *jsonrpc.Message
+		callErr    error
+		clientKey  = canonicalIDKey(msg.ID)
+		registered *inFlightCall
 	)
+	defer func() {
+		if registered == nil {
+			return
+		}
+		b.inFlightMu.Lock()
+		if b.inFlight[clientKey] == registered {
+			delete(b.inFlight, clientKey)
+		}
+		b.inFlightMu.Unlock()
+	}()
 	for {
 		toolMeta, found, drifted, driftReason, verifyGen, err := cc.waitAndGetTool(verifyCtx, toolName)
 		if err != nil {
@@ -857,35 +991,49 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 			}
 		}
 
-		// Re-check immediately before forwarding so a list_changed received
-		// during policy checks or encoding cannot slip a call through.
-		if cc.isVerifiedGen(verifyGen) {
-			break
+		// The generation check and the cancellation check run under the
+		// child's dispatch lock, in the same critical section as the write, so
+		// a list_changed or cancel that lands after the check cannot slip a
+		// call through. On a generation mismatch the loop re-verifies and
+		// re-runs policy.
+		verifyGenSnapshot := verifyGen
+		childResp, callErr = cc.callTracked(ctx, "tools/call", fwdRaw, func(childReqID json.RawMessage) {
+			registered = &inFlightCall{
+				child:      cc,
+				childReqID: bytes.Clone(childReqID),
+			}
+			b.inFlightMu.Lock()
+			b.inFlight[clientKey] = registered
+			b.inFlightMu.Unlock()
+		}, func() error {
+			if b.isCancelled(clientKey) {
+				return errRequestCancelled
+			}
+			if !cc.isVerifiedGen(verifyGenSnapshot) {
+				return errGenerationChanged
+			}
+			return nil
+		})
+		if errors.Is(callErr, errGenerationChanged) {
+			continue
 		}
+		break
 	}
-
-	clientIDKey := canonicalIDKey(msg.ID)
-	var registered *inFlightCall
-	defer func() {
-		if registered == nil {
-			return
-		}
-		b.inFlightMu.Lock()
-		if b.inFlight[clientIDKey] == registered {
-			delete(b.inFlight, clientIDKey)
-		}
-		b.inFlightMu.Unlock()
-	}()
-
-	childResp, err := cc.callTracked(ctx, "tools/call", fwdRaw, func(childReqID json.RawMessage) {
-		registered = &inFlightCall{
-			child:      cc,
-			childReqID: bytes.Clone(childReqID),
-		}
-		b.inFlightMu.Lock()
-		b.inFlight[clientIDKey] = registered
-		b.inFlightMu.Unlock()
-	})
+	err := callErr
+	if errors.Is(err, errRequestCancelled) {
+		b.counters.Processed.Add(1)
+		b.counters.Skipped.Add(1)
+		b.logAudit(audit.Event{
+			RPCID:    rpcID,
+			Server:   cc.srv.Name,
+			Tool:     toolName,
+			Method:   msg.Method,
+			Decision: "skipped",
+			Rule:     "cancelled",
+			Reason:   "request cancelled by client before dispatch",
+		})
+		return
+	}
 	if err != nil {
 		b.rejectToolCall(writer, msg.ID, CodeInternalError, audit.Event{
 			RPCID:    rpcID,
@@ -899,10 +1047,16 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 		return
 	}
 
+	// ObserveResult must run before returning the response so subsequent
+	// client calls immediately see updated taint and secret watchsets.
+	// A child error is observed too: error.message and error.data reach the
+	// client, so a secret there must enter the watchset.
 	if childResp.Error == nil {
-		// ObserveResult must run before returning the response so subsequent
-		// client calls immediately see updated taint and secret watchsets.
 		b.policy.ObserveResult(b.session, pcall, childResp.Result)
+	} else if errRaw, mErr := json.Marshal(childResp.Error); mErr == nil {
+		b.policy.ObserveResult(b.session, pcall, errRaw)
+	} else {
+		b.policy.ObserveResult(b.session, pcall, nil)
 	}
 
 	b.counters.Processed.Add(1)
@@ -1034,21 +1188,29 @@ func (b *Broker) resolveToolTarget(ctx context.Context, prefixed string) (*child
 	return nil, "", "", fmt.Errorf("ambiguous or unknown tool %q", prefixed)
 }
 
-// logAuditArgs records ev with an args_sha fingerprint of args (omitted when args is empty).
+// logAuditArgs records ev with an args_sha fingerprint of args. A call with no
+// arguments gets the fingerprint of the empty input rather than an empty field.
 func (b *Broker) logAuditArgs(ev audit.Event, args []byte) {
 	if b.audit == nil {
 		return
 	}
-	if len(args) == 0 {
-		_ = b.audit.Log(ev)
-		return
-	}
-	_ = b.audit.LogWithArgs(ev, args)
+	b.noteAuditErr(b.audit.LogWithArgs(ev, args))
 }
 
 func (b *Broker) logAudit(ev audit.Event) {
 	if b.audit != nil {
-		_ = b.audit.Log(ev)
+		b.noteAuditErr(b.audit.Log(ev))
+	}
+}
+
+// noteAuditErr fails closed: after the first audit write error all further
+// tools/call requests are denied, and the error is reported on stderr once.
+func (b *Broker) noteAuditErr(err error) {
+	if err == nil {
+		return
+	}
+	if b.auditFailed.CompareAndSwap(false, true) {
+		fmt.Fprintf(b.stderr, "mcp-fence: audit log write failed, denying further tool calls: %v\n", err)
 	}
 }
 
