@@ -152,6 +152,13 @@ type fieldIndex struct {
 	suffixes map[string]struct{}
 	shingles map[string]struct{}
 	bytes    [256]bool
+	// lastBytes marks the final byte of every field: a chain can only start with a pattern
+	// whose first byte is one of them.
+	lastBytes [256]bool
+	// lastPairs holds the last two bytes of every field and tailTriples every 3-byte window
+	// in the last maxAffixLen bytes of a field (see chunkIndex).
+	lastPairs   map[uint16]struct{}
+	tailTriples map[uint32]struct{}
 }
 
 // newFieldIndex indexes fields until maxChunkFieldBytes is spent. complete is false when a
@@ -162,6 +169,9 @@ func newFieldIndex(fields []string) (ix *fieldIndex, complete bool) {
 		prefixes: make(map[string]struct{}),
 		suffixes: make(map[string]struct{}),
 		shingles: make(map[string]struct{}),
+
+		lastPairs:   make(map[uint16]struct{}),
+		tailTriples: make(map[uint32]struct{}),
 	}
 	complete = true
 	seenLen := make(map[int]struct{})
@@ -184,6 +194,15 @@ func newFieldIndex(fields []string) (ix *fieldIndex, complete bool) {
 		}
 		for i := 0; i < len(f); i++ {
 			ix.bytes[f[i]] = true
+		}
+		if len(f) > 0 {
+			ix.lastBytes[f[len(f)-1]] = true
+		}
+		if len(f) >= 2 {
+			ix.lastPairs[k2(f, len(f)-2)] = struct{}{}
+		}
+		for i := max(0, len(f)-maxAffixLen); i+3 <= len(f); i++ {
+			ix.tailTriples[k3(f, i)] = struct{}{}
 		}
 		for r := 1; r <= len(f) && r <= maxAffixLen; r++ {
 			ix.prefixes[f[:r]] = struct{}{}
@@ -257,9 +276,97 @@ func (w *secretSet) chunked(fields []string) bool {
 		// cleared, so fail closed (secret_egress).
 		return true
 	}
+	if ci := w.idxChunk(); ci != nil {
+		return ci.anyCovered(ix)
+	}
 	for p := range w.chunkPatterns {
 		if ix.covers(p) {
 			return true
+		}
+	}
+	return false
+}
+
+// chunkIndex groups chunk patterns by their first shingle and by their first 1, 2 and 3
+// bytes, so that only patterns that can possibly be covered by the fields are examined.
+//
+// A pattern is covered either by shingles (then its first shingle occurs in the fields) or
+// by a chain, which starts with a suffix of some field equal to pattern[:r], r >= 1:
+//   - r == 1: the first byte is the last byte of a field;
+//   - r == 2: the first two bytes are the last two bytes of a field;
+//   - r >= 3: the first three bytes occur inside the last maxAffixLen bytes of a field.
+type chunkIndex struct {
+	n         int
+	byShingle map[string][]string
+	short     []string
+	first1    [256][]string
+	first2    map[uint16][]string
+	first3    map[uint32][]string
+}
+
+func k2(s string, i int) uint16 { return uint16(s[i]) | uint16(s[i+1])<<8 }
+func k3(s string, i int) uint32 {
+	return uint32(s[i]) | uint32(s[i+1])<<8 | uint32(s[i+2])<<16
+}
+
+func buildChunkIndex(set map[string]struct{}) *chunkIndex {
+	ci := &chunkIndex{
+		n:         len(set),
+		byShingle: make(map[string][]string, len(set)),
+		first2:    make(map[uint16][]string),
+		first3:    make(map[uint32][]string, len(set)),
+	}
+	for p := range set {
+		if len(p) < shingleLen {
+			// Cannot happen (patterns are at least minNormalizedSecret long); keep the
+			// pattern checkable regardless.
+			ci.short = append(ci.short, p)
+			continue
+		}
+		ci.byShingle[p[:shingleLen]] = append(ci.byShingle[p[:shingleLen]], p)
+		ci.first1[p[0]] = append(ci.first1[p[0]], p)
+		ci.first2[k2(p, 0)] = append(ci.first2[k2(p, 0)], p)
+		ci.first3[k3(p, 0)] = append(ci.first3[k3(p, 0)], p)
+	}
+	return ci
+}
+
+// anyCovered reports whether some indexed pattern is covered by the fields.
+func (ci *chunkIndex) anyCovered(ix *fieldIndex) bool {
+	for _, p := range ci.short {
+		if ix.covers(p) {
+			return true
+		}
+	}
+	for sh := range ix.shingles {
+		for _, p := range ci.byShingle[sh] {
+			if ix.covers(p) {
+				return true
+			}
+		}
+	}
+	for b := 0; b < 256; b++ {
+		if !ix.lastBytes[b] {
+			continue
+		}
+		for _, p := range ci.first1[b] {
+			if ix.covers(p) {
+				return true
+			}
+		}
+	}
+	for k := range ix.lastPairs {
+		for _, p := range ci.first2[k] {
+			if ix.covers(p) {
+				return true
+			}
+		}
+	}
+	for k := range ix.tailTriples {
+		for _, p := range ci.first3[k] {
+			if ix.covers(p) {
+				return true
+			}
 		}
 	}
 	return false

@@ -35,6 +35,8 @@ type secretSet struct {
 	// incomplete is set when observation could not inspect all of a result (embedded JSON
 	// candidates beyond the attempt limit). The session then treats the result as unreadable.
 	incomplete bool
+	// idx accelerates matching; see match_index.go. Nil or stale means a plain scan.
+	idx *secretIndexes
 	// b64Budget and b64Bytes bound the base64 decoding of one observe call.
 	b64Budget int
 	b64Bytes  int
@@ -53,6 +55,7 @@ const (
 func (w *secretSet) observe(v any) {
 	w.b64Budget, w.b64Bytes = maxBase64Decodes, maxBase64DecodeSize
 	w.observeDepth(v, 0)
+	w.reindex()
 }
 
 func (w *secretSet) observeDepth(v any, depth int) {
@@ -348,17 +351,13 @@ func unescapeJSONUnicode(s string) string {
 }
 
 func (w *secretSet) matchText(s string) bool {
-	for pattern := range w.patterns {
-		if strings.Contains(s, pattern) {
-			return true
-		}
+	if containsAny(w.idxPatterns(), w.patterns, s) {
+		return true
 	}
 	if len(w.hexPatterns) > 0 {
 		lower := strings.Map(lowerASCII, s)
-		for hp := range w.hexPatterns {
-			if strings.Contains(lower, hp) {
-				return true
-			}
+		if containsAny(w.idxHex(), w.hexPatterns, lower) {
+			return true
 		}
 	}
 	return false
@@ -375,17 +374,10 @@ func (w *secretSet) matchEncoded(s string) bool {
 		return false
 	}
 	lower := strings.Map(lowerASCII, stripped)
-	for hp := range w.hexPatterns {
-		if strings.Contains(lower, hp) {
-			return true
-		}
+	if containsAny(w.idxHex(), w.hexPatterns, lower) {
+		return true
 	}
-	for ep := range w.encPatterns {
-		if strings.Contains(stripped, ep) {
-			return true
-		}
-	}
-	return false
+	return containsAny(w.idxEnc(), w.encPatterns, stripped)
 }
 
 func (w *secretSet) containsSecret(s string) bool {
