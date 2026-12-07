@@ -1,5 +1,6 @@
 {
   "name": "mcp-fence-market",
+  "description": "Marketplace for mcp-fence, a deterministic security broker for local MCP servers.",
   "owner": {
     "name": "Mysthy"
   },
