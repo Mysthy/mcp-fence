@@ -1,0 +1,6 @@
+{
+  "filesystem_npm": "@modelcontextprotocol/server-filesystem",
+  "filesystem_version": "2.4.2",
+  "fetch_pypi": "mcp-server-fetch",
+  "fetch_version": "2026.12.5"
+}

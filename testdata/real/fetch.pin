@@ -1,0 +1,1 @@
+uvx --from mcp-server-fetch==2026.12.5 mcp-server-fetch --ignore-robots-txt --allow-private-ips
