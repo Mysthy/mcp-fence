@@ -34,7 +34,7 @@ import (
 // maxChunkFieldBytes is denied as secret_egress while any secret is being watched.
 const (
 	egressBufferBytes   = 4096
-	maxChunkPatterns    = 4096
+	maxChunkPatterns    = 65536 // ~8 patterns per distinct token: fits protected files of several thousand lines
 	maxChunkPatternLen  = 64 << 10
 	maxChainLen         = 512
 	maxChunkFieldBytes  = 64 << 10

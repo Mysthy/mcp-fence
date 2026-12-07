@@ -197,3 +197,36 @@ func TestGeminiFinding6ChunkLimits(t *testing.T) {
 		check(t, e, s, Call{Server: "other", Role: RoleTrusted, Args: raw(t, map[string]string{"body": big})}, "secret_egress")
 	})
 }
+
+// A realistic large protected file must stay readable, and a secret from its last line
+// must still be caught when split across fields.
+func TestLargeProtectedFileStaysReadable(t *testing.T) {
+	e := New(PolicyConfig{})
+	var lines []string
+	for i := 0; i < 3000; i++ {
+		lines = append(lines, fmt.Sprintf("SERVICE_%04d_TOKEN=tok%04dvalue%08x", i, i, i*2654435761))
+	}
+	lines = append(lines, "LAST_API_KEY=zz9last0secret7value")
+	s := &Session{}
+	observeSensitive(t, e, s, strings.Join(lines, "\n"))
+	if s.unreadable {
+		t.Fatal("3000-line protected file made the session unreadable")
+	}
+	check(t, e, s, Call{Server: "other", Role: RoleTrusted, Args: raw(t, map[string]string{"b": "secret7value", "a": "zz9last0"})}, "secret_egress")
+	check(t, e, s, Call{Server: "other", Role: RoleTrusted, Args: raw(t, map[string]string{"body": "harmless text"})}, "")
+}
+
+func BenchmarkSinkCallLargeWatchSet(b *testing.B) {
+	e := New(PolicyConfig{})
+	var lines []string
+	for i := 0; i < 3000; i++ {
+		lines = append(lines, fmt.Sprintf("SERVICE_%04d_TOKEN=tok%04dvalue%08x", i, i, i*2654435761))
+	}
+	s := &Session{}
+	e.ObserveResult(s, Call{Server: "fs", Role: RoleSensitiveReader}, []byte(fmt.Sprintf(`{"content":[{"type":"text","text":%q}]}`, strings.Join(lines, "\n"))))
+	args := []byte(`{"url":"https://example.test/x","body":"a fairly ordinary request body with some words in it"}`)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		e.CheckCall(s, Call{Server: "other", Role: RoleTrusted, Args: args})
+	}
+}
