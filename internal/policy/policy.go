@@ -38,12 +38,23 @@ type ToolOverride struct {
 	Role Role `json:"role"`
 }
 
+// AllowValue declares one exact argument value that skips the path-glob, URL and host
+// heuristics for one tool. Tool is "<server>__<tool>". Key, when set, restricts the value
+// to the argument of that exact name (arrays keep the name of the field that holds them);
+// when empty the value is allowed under any name. Value is compared byte for byte.
+type AllowValue struct {
+	Tool  string `json:"tool"`
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
 type PolicyConfig struct {
 	FSRoots        []string                `json:"fs_roots"`
 	AllowedHosts   []string                `json:"allowed_hosts"`
 	ProtectedPaths []string                `json:"protected_paths"`
 	EnvAllow       []string                `json:"env_allow"`
 	ToolOverrides  map[string]ToolOverride `json:"tool_overrides"`
+	AllowValues    []AllowValue            `json:"allow_values"`
 }
 
 type toolKey struct {
@@ -60,6 +71,7 @@ type Engine struct {
 	cfg          PolicyConfig
 	overrides    map[toolKey]ToolOverride
 	allowedHosts []allowedHostEntry
+	allowValues  map[allowValueKey]struct{}
 	// invalidConfig is set when the configuration cannot be applied faithfully (a tool
 	// override whose key is not "<server>__<tool>"). Every call is then denied.
 	invalidConfig bool
@@ -72,6 +84,7 @@ func New(cfg PolicyConfig) *Engine {
 	cfg.ProtectedPaths = slices.Clone(cfg.ProtectedPaths)
 	cfg.EnvAllow = slices.Clone(cfg.EnvAllow)
 	cfg.ToolOverrides = maps.Clone(cfg.ToolOverrides)
+	cfg.AllowValues = slices.Clone(cfg.AllowValues)
 
 	overrides := make(map[toolKey]ToolOverride, len(cfg.ToolOverrides))
 	invalidConfig := false
@@ -85,6 +98,19 @@ func New(cfg PolicyConfig) *Engine {
 		overrides[toolKey{Server: server, Tool: tool}] = override
 	}
 
+	allowValues := make(map[allowValueKey]struct{}, len(cfg.AllowValues))
+	for _, av := range cfg.AllowValues {
+		server, tool, ok := strings.Cut(av.Tool, "__")
+		if !ok || server == "" || tool == "" || av.Value == "" || len(av.Value) > MaxAllowValueLen ||
+			len(av.Key) > MaxAllowValueLen || !utf8.ValidString(av.Value) || !utf8.ValidString(av.Key) {
+			// A dropped entry would only tighten, but a malformed one is an operator
+			// mistake that should not go unnoticed: fail closed like a bad override.
+			invalidConfig = true
+			continue
+		}
+		allowValues[allowValueKey{tool: av.Tool, key: av.Key, value: av.Value}] = struct{}{}
+	}
+
 	allowedHosts := make([]allowedHostEntry, 0, len(cfg.AllowedHosts))
 	for _, rawHost := range cfg.AllowedHosts {
 		if entry, ok := parseAllowedHost(rawHost); ok {
@@ -96,6 +122,7 @@ func New(cfg PolicyConfig) *Engine {
 		cfg:          cfg,
 		overrides:    overrides,
 		allowedHosts: allowedHosts,
+		allowValues:  allowValues,
 
 		invalidConfig: invalidConfig,
 	}
@@ -112,6 +139,90 @@ type Session struct {
 	// to detect a secret split across consecutive calls (see chunks.go).
 	egress      []string
 	egressBytes int
+
+	// pending holds reservations made by CheckCallPending that are neither committed nor
+	// rolled back. They count as taint and egress data for every concurrent check.
+	pending map[*Pending]struct{}
+	// version increases on every change a flow check depends on, so a check that was
+	// cleared under the read lock is not repeated under the write lock when nothing changed.
+	version uint64
+}
+
+// Pending is a call cleared by CheckCallPending whose effects on the session (taint,
+// egress buffer) are reserved but not yet permanent. Exactly one of Commit and Rollback
+// takes effect; later calls are no-ops, and both are safe on a nil *Pending.
+type Pending struct {
+	s        *Session
+	origin   string
+	untrust  bool
+	fields   []string
+	sink     bool
+	finished bool
+}
+
+// Commit makes the reserved taint and egress data permanent.
+func (p *Pending) Commit() {
+	if p == nil {
+		return
+	}
+	s := p.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p.finished {
+		return
+	}
+	p.finished = true
+	delete(s.pending, p)
+	s.version++
+	s.applyLocked(p.origin, p.untrust, p.sink, p.fields)
+}
+
+// Rollback discards the reservation, for a call that was cleared but never dispatched.
+func (p *Pending) Rollback() {
+	if p == nil {
+		return
+	}
+	s := p.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p.finished {
+		return
+	}
+	p.finished = true
+	delete(s.pending, p)
+	s.version++
+}
+
+func (s *Session) applyLocked(origin string, untrusted, sink bool, fields []string) {
+	if untrusted {
+		if s.origins == nil {
+			s.origins = make(map[string]struct{})
+		}
+		s.origins[origin] = struct{}{}
+	}
+	if sink {
+		s.recordEgress(fields)
+	}
+}
+
+// MaxAllowValueLen bounds an allow_values key or value, in bytes.
+const MaxAllowValueLen = 4096
+
+type allowValueKey struct{ tool, key, value string }
+
+// allowFunc returns the allow_values matcher for a call, or nil when none applies.
+func (e *Engine) allowFunc(c Call) func(field, value string) bool {
+	if len(e.allowValues) == 0 {
+		return nil
+	}
+	tool := c.Server + "__" + c.Tool
+	return func(field, value string) bool {
+		if _, ok := e.allowValues[allowValueKey{tool: tool, key: field, value: value}]; ok {
+			return true
+		}
+		_, ok := e.allowValues[allowValueKey{tool: tool, value: value}]
+		return ok
+	}
 }
 
 func (e *Engine) role(c Call) Role {
@@ -136,11 +247,36 @@ func deny(rule, reason string) Decision {
 // non-existent parent created after CheckCall) for a symlink between validation and open
 // cannot be prevented purely in userspace; full mitigation requires OS sandboxing.
 func (e *Engine) CheckCall(s *Session, c Call) Decision {
+	d, _ := e.check(s, c, false)
+	return d
+}
+
+// CheckCallPending evaluates a call like CheckCall but does not change the session
+// permanently. An allowed call returns a non-nil *Pending whose effects are reserved:
+// concurrent checks already see them, but they are discarded by Rollback. The caller
+// commits once the call is verifiably dispatched (the broker does it under the child's
+// dispatch lock, after the lockfile generation check) and rolls back otherwise, so a call
+// refused after policy evaluation (for example lockfile drift) leaves no taint behind.
+// A denied call returns a nil *Pending.
+func (e *Engine) CheckCallPending(s *Session, c Call) (Decision, *Pending) {
+	return e.check(s, c, true)
+}
+
+func (e *Engine) check(s *Session, c Call, reserve bool) (Decision, *Pending) {
+	var p *Pending
+	d := e.evaluate(s, c, reserve, &p)
+	if !d.Allow {
+		return d, nil
+	}
+	return d, p
+}
+
+func (e *Engine) evaluate(s *Session, c Call, reserve bool, out **Pending) Decision {
 	if s == nil || c.Server == "" {
 		return deny("invalid_call", "session and server are required")
 	}
 	if e.invalidConfig {
-		return deny("invalid_config", "policy configuration contains an invalid tool override")
+		return deny("invalid_config", "policy configuration contains an invalid tool override or allow_values entry")
 	}
 	role := e.role(c)
 	switch role {
@@ -156,7 +292,7 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 	if !ok {
 		return deny("invalid_arguments", "expected an arguments object")
 	}
-	var targets argumentTargets
+	targets := argumentTargets{allow: e.allowFunc(c)}
 	targetsOK := targets.collect("", args)
 	// Fail closed: an untrusted reader (whatever its annotations say or omit) and any call
 	// addressed to a URL or host count as sinks. A sensitive reader without hints is not
@@ -166,16 +302,19 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 		len(targets.urls) > 0 || len(targets.hosts) > 0 || len(targets.hostPorts) > 0
 	untrusted := role == RoleUntrustedReader || hints.OpenWorld
 	fields := callFields(args)
-	if d := s.checkFlow(c.Server, sink, args, c.Args, fields); !d.Allow {
+	d, seen := s.checkFlow(c.Server, sink, args, c.Args, fields)
+	if !d.Allow {
 		return d
 	}
 	if !targetsOK {
 		return deny("invalid_arguments", "invalid path or URL argument")
 	}
-	for _, path := range targets.paths {
+	for i, path := range targets.paths {
 		// A glob is expanded by the server after validation and can match a symlink that
-		// leaves the roots, so path arguments with glob metacharacters are denied.
-		if hasGlobMeta(path) {
+		// leaves the roots, so path arguments with glob metacharacters are denied, unless
+		// the operator allowed this exact value (it is then taken literally). The roots
+		// are enforced either way.
+		if hasGlobMeta(path) && !targets.pathsAllowed[i] {
 			return deny("path_outside_roots", "glob patterns are not permitted in path arguments")
 		}
 		resolved, err := resolvePath(path)
@@ -183,18 +322,18 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 			return deny("path_outside_roots", "path is outside the permitted roots or cannot be resolved")
 		}
 	}
-	for _, raw := range targets.urls {
-		if !e.allowedURL(raw) {
+	for i, raw := range targets.urls {
+		if !targets.urlsAllowed[i] && !e.allowedURL(raw) {
 			return deny("host_not_allowed", "URL requires an allowed host")
 		}
 	}
-	for _, raw := range targets.hosts {
-		if !e.allowedHostValue(raw) {
+	for i, raw := range targets.hosts {
+		if !targets.hostsAllowed[i] && !e.allowedHostValue(raw) {
 			return deny("host_not_allowed", "host requires an allowed host")
 		}
 	}
 	for _, hp := range targets.hostPorts {
-		if !e.allowedHostPort(hp.host, hp.port) {
+		if !hp.allowed && !e.allowedHostPort(hp.host, hp.port) {
 			return deny("host_not_allowed", "host and port require an allowed host")
 		}
 	}
@@ -202,34 +341,66 @@ func (e *Engine) CheckCall(s *Session, c Call) Decision {
 	// must observe each other's effects before this call is cleared.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if d := s.checkFlowLocked(c.Server, sink, args, c.Args, fields); !d.Allow {
-		return d
-	}
-	if untrusted {
-		if s.origins == nil {
-			s.origins = make(map[string]struct{})
+	// Nothing the check depends on changed since the read-locked pass: it is still valid.
+	if s.version != seen {
+		if d := s.checkFlowLocked(c.Server, sink, args, c.Args, fields); !d.Allow {
+			return d
 		}
-		s.origins[c.Server] = struct{}{}
 	}
-	if sink {
-		s.recordEgress(fields)
+	if reserve {
+		if !untrusted && !sink {
+			return Decision{Allow: true} // Nothing to reserve.
+		}
+		p := &Pending{s: s, origin: c.Server, untrust: untrusted, fields: fields, sink: sink}
+		if s.pending == nil {
+			s.pending = make(map[*Pending]struct{})
+		}
+		s.pending[p] = struct{}{}
+		s.version++
+		*out = p
+		return Decision{Allow: true}
 	}
+	if untrusted || sink {
+		s.version++
+	}
+	s.applyLocked(c.Server, untrusted, sink, fields)
 	return Decision{Allow: true}
 }
 
-func (s *Session) checkFlow(server string, sink bool, args map[string]any, rawArgs json.RawMessage, fields []string) Decision {
+func (s *Session) checkFlow(server string, sink bool, args map[string]any, rawArgs json.RawMessage, fields []string) (Decision, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.checkFlowLocked(server, sink, args, rawArgs, fields)
+	return s.checkFlowLocked(server, sink, args, rawArgs, fields), s.version
 }
 
 func (s *Session) checkFlowLocked(server string, sink bool, args map[string]any, rawArgs json.RawMessage, fields []string) Decision {
-	if s.unreadable || s.secrets.inArgs(args, rawArgs, fields, s.egress) {
+	buffered := s.egress
+	if len(s.pending) > 0 {
+		// Reserved calls count as already sent: a concurrent call must not be cleared
+		// against a state that leaves them out.
+		buffered = slices.Clone(s.egress)
+		for p := range s.pending {
+			if p.sink {
+				for _, f := range p.fields {
+					if len(f) > egressBufferBytes {
+						f = f[len(f)-egressBufferBytes:]
+					}
+					buffered = append(buffered, f)
+				}
+			}
+		}
+	}
+	if s.unreadable || s.secrets.inArgs(args, rawArgs, fields, buffered) {
 		return deny("secret_egress", "sensitive data cannot be cleared for egress")
 	}
 	if sink {
 		for origin := range s.origins {
 			if origin != server {
+				return deny("cross_server_taint", "sink is on a different server from untrusted data")
+			}
+		}
+		for p := range s.pending {
+			if p.untrust && p.origin != server {
 				return deny("cross_server_taint", "sink is on a different server from untrusted data")
 			}
 		}
@@ -413,6 +584,7 @@ func (e *Engine) ObserveResult(s *Session, c Call, result json.RawMessage) {
 	readable := !sensitive || decode(result, &values)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.version++
 	if untrusted {
 		if s.origins == nil {
 			s.origins = make(map[string]struct{})
@@ -566,9 +738,40 @@ type argumentTargets struct {
 	hosts []string
 	// hostPorts are host arguments that sit next to a "port" argument in the same object.
 	hostPorts []hostPort
+
+	// allow reports whether the operator declared (field, value) as an allowed value. The
+	// parallel *Allowed slices record the answer for each collected target. An allowed
+	// value is still collected (it still makes the call a sink and a path still has to
+	// resolve under fs_roots); only the glob denial and the allowed_hosts check are skipped.
+	allow        func(field, value string) bool
+	pathsAllowed []bool
+	urlsAllowed  []bool
+	hostsAllowed []bool
 }
 
-type hostPort struct{ host, port string }
+type hostPort struct {
+	host, port string
+	allowed    bool
+}
+
+func (t *argumentTargets) isAllowed(field, value string) bool {
+	return t.allow != nil && t.allow(field, value)
+}
+
+func (t *argumentTargets) addPath(field, s string) {
+	t.paths = append(t.paths, s)
+	t.pathsAllowed = append(t.pathsAllowed, t.isAllowed(field, s))
+}
+
+func (t *argumentTargets) addURL(field, s string) {
+	t.urls = append(t.urls, s)
+	t.urlsAllowed = append(t.urlsAllowed, t.isAllowed(field, s))
+}
+
+func (t *argumentTargets) addHost(field, s string) {
+	t.hosts = append(t.hosts, s)
+	t.hostsAllowed = append(t.hostsAllowed, t.isAllowed(field, s))
+}
 
 func hasGlobMeta(s string) bool { return strings.ContainsAny(s, "*?[") }
 
@@ -607,20 +810,20 @@ func (t *argumentTargets) collect(field string, v any) bool {
 		s, isString := v.(string)
 		switch fieldKind(field) {
 		case "url":
-			t.urls = append(t.urls, s)
+			t.addURL(field, s)
 		case "host":
-			t.hosts = append(t.hosts, s)
+			t.addHost(field, s)
 		case "path":
-			t.paths = append(t.paths, s)
+			t.addPath(field, s)
 			if looksLikeURL(s) {
-				t.urls = append(t.urls, s)
+				t.addURL(field, s)
 			}
 		case "weakpath":
 			// Ambiguous names (from, to, pattern): only values that look like a location.
 			if looksLikeURL(s) {
-				t.urls = append(t.urls, s)
+				t.addURL(field, s)
 			} else if looksLikePath(s) {
-				t.paths = append(t.paths, s)
+				t.addPath(field, s)
 			}
 			return true
 		case "weakurl", "weakdest":
@@ -629,16 +832,16 @@ func (t *argumentTargets) collect(field string, v any) bool {
 			// ("intranet") is checked too. Other weak names (origin: a git remote called
 			// "main") need a host-like value.
 			if looksLikeURL(s) {
-				t.urls = append(t.urls, s)
+				t.addURL(field, s)
 			} else if s != "" && (fieldKind(field) == "weakdest" || strings.ContainsAny(s, ".:/")) {
-				t.hosts = append(t.hosts, s)
+				t.addHost(field, s)
 			}
 			return true
 		default:
 			if looksLikeURL(s) {
-				t.urls = append(t.urls, s)
+				t.addURL(field, s)
 			} else if looksLikePath(s) {
-				t.paths = append(t.paths, s)
+				t.addPath(field, s)
 			}
 			return true
 		}

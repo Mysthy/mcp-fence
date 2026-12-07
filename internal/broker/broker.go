@@ -902,7 +902,11 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 		callErr    error
 		clientKey  = canonicalIDKey(msg.ID)
 		registered *inFlightCall
+		// pend reserves the policy effects (taint, egress buffer) of the call being
+		// dispatched; it is committed at the dispatch gate and rolled back on any other exit.
+		pend *policy.Pending
 	)
+	defer func() { pend.Rollback() }()
 	defer func() {
 		if registered == nil {
 			return
@@ -943,7 +947,9 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 			Role:        policy.Role(cc.srv.Role),
 			Annotations: toolMeta.Annotations,
 		}
-		decision := b.policy.CheckCall(b.session, pcall)
+		pend.Rollback() // An earlier attempt (generation changed) is superseded.
+		var decision policy.Decision
+		decision, pend = b.policy.CheckCallPending(b.session, pcall)
 		if !decision.Allow {
 			b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
 				RPCID:    rpcID,
@@ -1012,6 +1018,9 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 			if !cc.isVerifiedGen(verifyGenSnapshot) {
 				return errGenerationChanged
 			}
+			// Verified and about to be written: the taint and egress effects of this
+			// call become permanent. A call refused above leaves none.
+			pend.Commit()
 			return nil
 		})
 		if errors.Is(callErr, errGenerationChanged) {
@@ -1222,7 +1231,12 @@ func mapPolicyConfig(p config.Policy) policy.PolicyConfig {
 			overrides[k] = policy.ToolOverride{Role: policy.Role(v.Role)}
 		}
 	}
+	var allow []policy.AllowValue
+	for _, av := range p.AllowValues {
+		allow = append(allow, policy.AllowValue{Tool: av.Tool, Key: av.Key, Value: av.Value})
+	}
 	return policy.PolicyConfig{
+		AllowValues:    allow,
 		FSRoots:        p.FSRoots,
 		AllowedHosts:   p.AllowedHosts,
 		ProtectedPaths: p.ProtectedPaths,
