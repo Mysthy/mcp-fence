@@ -52,3 +52,10 @@ Read docs/PLAN.md (section "Итоговый план") for the product. This fi
 
 ## cmd/mcp-fence (wave 2)
 - `mcp-fence serve --config servers.json --lock mcp.lock.json [--audit audit.jsonl]`, `mcp-fence pin --config ... --lock ...`, `mcp-fence diff --config ... --lock ...` (exit 1 on drift).
+
+## internal/sandbox (v2)
+- Optional per-server `"sandbox": { "enabled", "network", "read_paths", "write_paths", "best_effort", "max_processes" }` (`config.Sandbox`; unknown keys rejected; options on a disabled sandbox rejected; `ResolvePaths` makes relative `read_paths`/`write_paths` absolute against the config directory).
+- `sandbox.Spec{Enabled, Network, ReadPaths, WritePaths, BestEffort, MaxProcesses}`; `Spec.Validate()` requires absolute, non-root paths. Pure, OS-independent generators: `BwrapArgs(spec, command, args, env, extraRead) []string`, `SBPLProfile(spec, command, extraRead) string`, `Requirements(spec, goos) (warnings, error)`.
+- `sandbox.Prepare(spec, command, args, env, extraRead) (*Prepared, error)` returns the real `Path`/`Args` to exec (bwrap / sandbox-exec wrapper on Linux/macOS, unchanged on Windows) plus `Configure(cmd)`, `Started(cmd)`, `Release()` hooks (Windows Job Object; `Release` kills any remaining descendants). `Warnings` must reach stderr.
+- Errors: `ErrInvalidSpec`, `ErrUnsupported` (platform cannot enforce a requested restriction), `ErrUnavailable` (tool missing/unusable). Without `best_effort` the broker refuses to start the server (`ErrChildSpawn` wrapping them); with it the server starts and a warning is written to stderr.
+- `ExecChildFactory.Spawn` is the only caller. The lockfile (`pin`/`diff`) is unaffected: it hashes `entrypoint` or the resolved `command`, never the wrapper.

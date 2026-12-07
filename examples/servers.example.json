@@ -7,7 +7,14 @@
       "env_allow": [],
       "role": "sensitive_reader",
       "entrypoint": "./node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
-      "deps_lock": "./package-lock.json"
+      "deps_lock": "./package-lock.json",
+      "sandbox": {
+        "enabled": true,
+        "network": false,
+        "read_paths": ["./node_modules"],
+        "write_paths": ["./workspace"],
+        "best_effort": true
+      }
     },
     {
       "name": "fetch",
