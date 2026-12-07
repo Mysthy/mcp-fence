@@ -49,6 +49,14 @@ type Server struct {
 	NoDepsLock bool `json:"no_deps_lock"`
 	// Sandbox optionally confines the stdio child with OS primitives.
 	Sandbox *Sandbox `json:"sandbox,omitempty"`
+	// Transport is "stdio" (default) or "http" (MCP Streamable HTTP). See http.go.
+	Transport string `json:"transport"`
+	// URL is the Streamable HTTP endpoint (transport "http" only).
+	URL string `json:"url"`
+	// HeadersFromEnv maps an HTTP header name to the broker environment
+	// variable holding its value (e.g. Authorization). Values never appear in
+	// config, lockfile or logs.
+	HeadersFromEnv map[string]string `json:"headers_from_env"`
 }
 
 // Sandbox is the per-server OS sandbox configuration. Relative read_paths and
@@ -184,6 +192,15 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("%w: duplicate server %q", ErrInvalidConfig, s.Name)
 		}
 		names[s.Name] = true
+		if err := validateTransport(s); err != nil {
+			return err
+		}
+		if s.Transport == TransportHTTP {
+			if !knownRole(s.Role) {
+				return fmt.Errorf("%w: server %q has an invalid role", ErrInvalidConfig, s.Name)
+			}
+			continue
+		}
 		if strings.TrimSpace(s.Command) == "" || hasControl(s.Command) {
 			return fmt.Errorf("%w: server %q requires a valid command", ErrInvalidConfig, s.Name)
 		}
@@ -505,7 +522,8 @@ func nextObjectFieldSchema(schema jsonSchema, key string) (jsonSchema, bool) {
 		}
 	case schemaServer:
 		switch key {
-		case "name", "command", "args", "env_allow", "role", "entrypoint", "deps_lock", "no_deps_lock":
+		case "name", "command", "args", "env_allow", "role", "entrypoint", "deps_lock", "no_deps_lock",
+			"transport", "url", "headers_from_env":
 			return schemaAny, true
 		case "sandbox":
 			return schemaSandbox, true

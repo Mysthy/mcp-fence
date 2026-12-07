@@ -83,7 +83,7 @@ func inspectServer(
 	clientVersion string,
 ) (lockfile.ServerEntry, error) {
 	env := config.FilterEnv(baseEnv, combineEnvAllow(globalEnvAllow, srv.EnvAllow))
-	child, err := factory.Spawn(ctx, srv, env)
+	child, err := spawnChild(ctx, factory, srv, env, baseEnv, limits, callTimeout)
 	if err != nil {
 		return lockfile.ServerEntry{}, err
 	}
@@ -213,6 +213,9 @@ func resolveCommandBinary(baseDir, command string) (string, error) {
 }
 
 func buildServerEntry(baseDir string, srv config.Server, rawTools json.RawMessage) (lockfile.ServerEntry, []cachedTool, error) {
+	if srv.Transport == config.TransportHTTP {
+		return buildHTTPServerEntry(srv, rawTools)
+	}
 	entry := lockfile.ServerEntry{
 		Name: srv.Name,
 	}

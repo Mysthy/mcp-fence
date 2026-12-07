@@ -90,7 +90,7 @@ func TestExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Servers) != 2 || cfg.Servers[0].Name != "filesystem" || cfg.Servers[1].Name != "fetch" {
+	if len(cfg.Servers) != 3 || cfg.Servers[2].Name != "remote" || cfg.Servers[2].Transport != "http" || cfg.Servers[0].Name != "filesystem" || cfg.Servers[1].Name != "fetch" {
 		t.Fatalf("unexpected example servers: %v", cfg.Servers)
 	}
 }

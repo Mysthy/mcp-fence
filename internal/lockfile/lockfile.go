@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -22,6 +23,10 @@ type ServerEntry struct {
 	DepsLockSHA256   string            `json:"deps_lock_sha256"`
 	ToolsSHA256      string            `json:"tools_sha256"`
 	Tools            map[string]string `json:"tools"`
+	// URL is set only for transport "http" servers (Streamable HTTP). Such an
+	// entry has no entrypoint/deps digests; a changed URL is drift. It is the
+	// last field so existing unkeyed literals keep compiling.
+	URL string `json:"url,omitempty"`
 }
 
 type Lock struct {
@@ -80,7 +85,16 @@ func validateEntry(key string, entry ServerEntry) error {
 		!utf8.ValidString(entry.ToolsSHA256) {
 		return fmt.Errorf("%w: invalid Unicode in server entry", ErrLockfile)
 	}
-	if !digestRe.MatchString(entry.EntrypointSHA256) {
+	if entry.URL != "" {
+		// Transport "http": the pinned identity is the URL plus the tools hash.
+		// Empty entrypoint/deps digests are allowed only for such entries.
+		if !utf8.ValidString(entry.URL) || len(entry.URL) > 2048 || strings.ContainsAny(entry.URL, "\x00\r\n\t ") {
+			return fmt.Errorf("%w: server %q has an invalid url", ErrLockfile, key)
+		}
+		if entry.EntrypointSHA256 != "" || entry.DepsLockSHA256 != "" {
+			return fmt.Errorf("%w: http server %q must not carry entrypoint or deps digests", ErrLockfile, key)
+		}
+	} else if !digestRe.MatchString(entry.EntrypointSHA256) {
 		return fmt.Errorf("%w: server %q has an invalid entrypoint_sha256 (want 64 lowercase hex)", ErrLockfile, key)
 	}
 	// An empty deps digest is allowed: it records an explicit no_deps_lock opt-out.
@@ -143,6 +157,8 @@ func decodeEntry(value any) (ServerEntry, error) {
 			entry.EntrypointSHA256 = s
 		case "deps_lock_sha256":
 			entry.DepsLockSHA256 = s
+		case "url":
+			entry.URL = s
 		case "tools_sha256":
 			entry.ToolsSHA256 = s
 		default:

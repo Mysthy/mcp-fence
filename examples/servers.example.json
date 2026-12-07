@@ -24,6 +24,13 @@
       "role": "sink",
       "entrypoint": "./servers/fetch/src/mcp_server_fetch/server.py",
       "deps_lock": "./servers/fetch/uv.lock"
+    },
+    {
+      "name": "remote",
+      "transport": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers_from_env": {"Authorization": "REMOTE_MCP_AUTH"},
+      "role": "untrusted_reader"
     }
   ],
   "policy": {
