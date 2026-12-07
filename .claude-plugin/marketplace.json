@@ -1,0 +1,13 @@
+{
+  "name": "mcp-fence-market",
+  "owner": {
+    "name": "Mysthy"
+  },
+  "plugins": [
+    {
+      "name": "mcp-fence",
+      "source": "./",
+      "description": "Deterministic security broker for local stdio MCP servers: tool lockfile (rug-pull), cross-server taint, secret egress blocking."
+    }
+  ]
+}

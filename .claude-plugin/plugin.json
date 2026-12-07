@@ -1,0 +1,16 @@
+{
+  "name": "mcp-fence",
+  "version": "0.1.0",
+  "description": "Deterministic security broker for local stdio MCP servers: tool lockfile (rug-pull), cross-server taint, secret egress blocking.",
+  "author": {
+    "name": "Mysthy"
+  },
+  "homepage": "https://github.com/Mysthy/mcp-fence",
+  "repository": "https://github.com/Mysthy/mcp-fence",
+  "license": "MIT",
+  "keywords": [
+    "security",
+    "mcp",
+    "appsec"
+  ]
+}
