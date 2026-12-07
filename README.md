@@ -95,7 +95,10 @@ Sample `servers.json` (from [examples/servers.example.json](examples/servers.exa
     "allowed_hosts": ["example.org"],
     "protected_paths": ["./workspace/private"],
     "env_allow": [],
-    "tool_overrides": {}
+    "tool_overrides": {},
+    "allow_values": [
+      { "tool": "filesystem__read_file", "key": "path", "value": "./workspace/app/[id].js" }
+    ]
   }
 }
 ```
@@ -114,6 +117,7 @@ Configuration rules:
 - `deps_lock` is required for every server. A server with no dependency lockfile must say so with `"no_deps_lock": true` (it is then pinned with an empty dependency digest). Setting both is an error.
 - `entrypoint` is optional: when omitted, the resolved `command` binary is hashed instead, so a swapped executable still shows up as drift.
 - Lockfile digests must be 64 lowercase hex characters (`deps_lock_sha256` may be empty only for `no_deps_lock` servers).
+- `policy.allow_values` is an optional list of `{"tool": "<server>__<tool>", "key": "<argument name, optional>", "value": "<exact string>"}` entries for false positives of the argument heuristics (for example a Next.js route file `app/[id].js`, which looks like a glob). An argument whose string equals `value` exactly (byte for byte, no normalization), in a call to that tool and, when `key` is given, under an argument of that name, skips the glob denial and the `allowed_hosts` URL/host check. It never skips `secret_egress` or `cross_server_taint` (an allowed URL still makes the call a sink), and a path value must still resolve under `fs_roots`. The child server receives the string unchanged, so a glob-character path is interpreted literally only if that server treats the argument as a literal path; check this before allowing it, because a server that expands globs will expand it. `tool` must name a configured server, `value` must be a non-empty string (at most 4096 bytes, no control characters), and unknown fields or a malformed entry are rejected at load (`invalid_config`; the policy engine itself denies every call when handed a malformed entry).
 - If an audit write fails, the broker prints the error on stderr and denies every further `tools/call` (`audit_failure`).
 - JSON-RPC requests with `"id": null` are rejected with `-32600`.json
 {"time":"2026-11-30T12:00:00.123456Z","rpc_id":"3","server":"fakefetch","tool":"get","method":"tools/call","decision":"blocked","rule":"cross_server_taint","reason":"sink is on a different server from untrusted data","args_sha":"a3f1c8d04b92e710"}

@@ -24,6 +24,9 @@
     "allowed_hosts": ["example.org"],
     "protected_paths": ["./workspace/private"],
     "env_allow": [],
-    "tool_overrides": {}
+    "tool_overrides": {},
+    "allow_values": [
+      { "tool": "filesystem__read_file", "key": "path", "value": "./workspace/app/[id].js" }
+    ]
   }
 }

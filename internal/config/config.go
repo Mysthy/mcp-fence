@@ -53,7 +53,23 @@ type Policy struct {
 	ProtectedPaths []string                `json:"protected_paths"`
 	EnvAllow       []string                `json:"env_allow"`
 	ToolOverrides  map[string]ToolOverride `json:"tool_overrides"`
+	// AllowValues lists exact argument values that skip the path-glob, URL and host
+	// heuristics for one tool (never secret_egress, cross_server_taint or fs_roots).
+	AllowValues []AllowValue `json:"allow_values"`
 }
+
+// AllowValue is one policy.allow_values entry: Tool is "<server>__<tool>", Key is an
+// optional exact argument name, Value the exact argument value.
+type AllowValue struct {
+	Tool  string `json:"tool"`
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+const (
+	maxAllowValues   = 1024
+	maxAllowValueLen = 4096
+)
 
 type ToolOverride struct {
 	Role string `json:"role"`
@@ -202,6 +218,21 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("%w: tool %q has an invalid role", ErrInvalidConfig, key)
 		}
 	}
+	if len(c.Policy.AllowValues) > maxAllowValues {
+		return fmt.Errorf("%w: policy allow_values has more than %d entries", ErrInvalidConfig, maxAllowValues)
+	}
+	for i, av := range c.Policy.AllowValues {
+		server, tool, ok := strings.Cut(av.Tool, "__")
+		if !ok || !names[server] || tool == "" || strings.TrimSpace(tool) != tool || hasControl(tool) {
+			return fmt.Errorf("%w: policy allow_values[%d] tool must be \"<server>__<tool>\" of a configured server", ErrInvalidConfig, i)
+		}
+		if av.Value == "" || len(av.Value) > maxAllowValueLen || hasControl(av.Value) {
+			return fmt.Errorf("%w: policy allow_values[%d] value must be a non-empty string without control characters (max %d bytes)", ErrInvalidConfig, i, maxAllowValueLen)
+		}
+		if len(av.Key) > maxAllowValueLen || hasControl(av.Key) {
+			return fmt.Errorf("%w: policy allow_values[%d] key is invalid", ErrInvalidConfig, i)
+		}
+	}
 	return nil
 }
 
@@ -320,6 +351,8 @@ const (
 	schemaPolicy
 	schemaToolOverrides
 	schemaToolOverride
+	schemaAllowValues
+	schemaAllowValue
 )
 
 func checkJSON(data []byte) error {
@@ -374,8 +407,11 @@ func walkJSONValue(dec *json.Decoder, schema jsonSchema, depth int) error {
 		return nil
 	case json.Delim('['):
 		elemSchema := schemaAny
-		if schema == schemaServers {
+		switch schema {
+		case schemaServers:
 			elemSchema = schemaServer
+		case schemaAllowValues:
+			elemSchema = schemaAllowValue
 		}
 		for dec.More() {
 			if err := walkJSONValue(dec, elemSchema, depth+1); err != nil {
@@ -418,6 +454,8 @@ func nextObjectFieldSchema(schema jsonSchema, key string) (jsonSchema, bool) {
 			return schemaAny, true
 		case "tool_overrides":
 			return schemaToolOverrides, true
+		case "allow_values":
+			return schemaAllowValues, true
 		default:
 			return schemaAny, false
 		}
@@ -425,6 +463,12 @@ func nextObjectFieldSchema(schema jsonSchema, key string) (jsonSchema, bool) {
 		return schemaToolOverride, true
 	case schemaToolOverride:
 		if key == "role" {
+			return schemaAny, true
+		}
+		return schemaAny, false
+	case schemaAllowValue:
+		switch key {
+		case "tool", "key", "value":
 			return schemaAny, true
 		}
 		return schemaAny, false
