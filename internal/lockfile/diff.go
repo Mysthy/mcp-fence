@@ -20,6 +20,7 @@ func Verify(want, got ServerEntry) []Drift {
 	var diffs []Drift
 	for _, d := range []Drift{
 		{Field: "name", Want: want.Name, Got: got.Name},
+		{Field: "url", Want: want.URL, Got: got.URL},
 		{Field: "entrypoint_sha256", Want: want.EntrypointSHA256, Got: got.EntrypointSHA256},
 		{Field: "deps_lock_sha256", Want: want.DepsLockSHA256, Got: got.DepsLockSHA256},
 		{Field: "tools_sha256", Want: want.ToolsSHA256, Got: got.ToolsSHA256},

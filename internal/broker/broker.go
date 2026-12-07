@@ -286,7 +286,7 @@ func (b *Broker) startChildren(ctx context.Context) error {
 
 	for _, srv := range b.cfg.Servers {
 		env := config.FilterEnv(b.environ, combineEnvAllow(b.cfg.Policy.EnvAllow, srv.EnvAllow))
-		child, err := b.factory.Spawn(ctx, srv, env)
+		child, err := spawnChild(ctx, b.factory, srv, env, b.environ, b.limits, b.callTimeout)
 		if err != nil {
 			cleanup()
 			return err

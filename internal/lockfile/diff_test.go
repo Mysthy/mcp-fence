@@ -6,7 +6,7 @@ import (
 )
 
 func TestVerify(t *testing.T) {
-	want := ServerEntry{"s", "binary", "deps", "total", map[string]string{"keep": "1", "gone": "2", "edit": "3"}}
+	want := ServerEntry{"s", "binary", "deps", "total", map[string]string{"keep": "1", "gone": "2", "edit": "3"}, ""}
 	for _, tc := range []struct {
 		name  string
 		want  ServerEntry
@@ -14,9 +14,9 @@ func TestVerify(t *testing.T) {
 		diffs []Drift
 	}{
 		{"unchanged", want, want, nil},
-		{"only entrypoint", want, ServerEntry{"s", "new", "deps", "total", want.Tools},
+		{"only entrypoint", want, ServerEntry{"s", "new", "deps", "total", want.Tools, ""},
 			[]Drift{{"entrypoint_sha256", "", "binary", "new"}}},
-		{"all hash drift", want, ServerEntry{"s", "B", "D", "T", map[string]string{"new": "4", "edit": "5", "keep": "1"}},
+		{"all hash drift", want, ServerEntry{"s", "B", "D", "T", map[string]string{"new": "4", "edit": "5", "keep": "1"}, ""},
 			[]Drift{
 				{"deps_lock_sha256", "", "deps", "D"},
 				{"entrypoint_sha256", "", "binary", "B"},
@@ -25,7 +25,7 @@ func TestVerify(t *testing.T) {
 				{"tool", "new", "", "4"},
 				{"tools_sha256", "", "total", "T"},
 			}},
-		{"missing inventory", want, ServerEntry{"s", "binary", "deps", "total", nil},
+		{"missing inventory", want, ServerEntry{"s", "binary", "deps", "total", nil, ""},
 			[]Drift{{"tool", "edit", "3", ""}, {"tool", "gone", "2", ""}, {"tool", "keep", "1", ""}}},
 		{"extra-only tools nil want", ServerEntry{Name: "s"}, ServerEntry{Name: "s", Tools: map[string]string{"b": "2", "a": "1"}},
 			[]Drift{{"tool", "a", "", "1"}, {"tool", "b", "", "2"}}},

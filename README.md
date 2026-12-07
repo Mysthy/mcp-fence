@@ -100,6 +100,25 @@ Sample `servers.json` (from [examples/servers.example.json](examples/servers.exa
 }
 ```
 
+### Remote servers (Streamable HTTP)
+
+A server can be a remote MCP endpoint instead of a local process (MCP spec 2025-03-26 / 2025-06-18 Streamable HTTP). Set `"transport": "http"` and `"url"`; do not set `command`, `args`, `entrypoint`, `deps_lock`, `no_deps_lock` or `env_allow`. `https` is required; plain `http` is accepted only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`). The URL must not contain credentials, a query or a fragment.
+
+```json
+{
+  "name": "remote",
+  "transport": "http",
+  "url": "https://mcp.example.com/mcp",
+  "headers_from_env": { "Authorization": "REMOTE_MCP_AUTH" },
+  "role": "untrusted_reader"
+}
+```
+
+- `headers_from_env` maps a header name to the broker environment variable that holds its value (for example `REMOTE_MCP_AUTH="Bearer ..."`). The value is read once at start, is never logged and never stored in the lockfile; a missing variable stops startup.
+- Everything else is unchanged: tool prefixing, role/policy checks, taint tracking, audit, and lockfile verification. For http servers `pin` records the `url` and the tools hashes (no entrypoint or dependency digests); a changed URL or tool list is drift.
+- The client POSTs each JSON-RPC message with `Accept: application/json, text/event-stream` and handles both JSON and SSE replies, sends `Mcp-Session-Id` (from `initialize`) and `MCP-Protocol-Version` on later requests, opens the optional GET event stream so `notifications/tools/list_changed` triggers the same re-verification as stdio, and sends `DELETE` on shutdown. Servers that issue no session id are treated as stateless.
+- Limits: responses and SSE events above the JSON-RPC byte limit (1 MiB by default) are rejected and the connection is treated as corrupt (fail closed). Each request is bounded by the call timeout. Redirects are never followed. Server-initiated requests (sampling, roots) are refused as for stdio. A lost session (HTTP 404) closes the server for the rest of the run; there is no automatic re-initialisation.
+- What is not covered: the remote server's own behaviour and network path. There is no OS sandbox for a remote server, and TLS trust is the operating system's.
 For runnable offline walkthroughs of the rug-pull and cross-server exfiltration defenses using the built-in fake servers, see [docs/DEMO.md](docs/DEMO.md).
 
 ## Example Audit Log Line
@@ -156,7 +175,7 @@ go test -fuzz=FuzzContainsSecret -fuzztime=10s ./internal/policy
 
 ## Roadmap
 
-- **Streamable HTTP transport:** Mediate remote/HTTP MCP servers alongside local stdio children.
+- **Streamable HTTP transport:** Done in v2 (see "Remote servers").
 - **OS sandboxing:** Restrict child processes with OS primitives (e.g., Landlock, seccomp, `openat2`/`RESOLVE_BENEATH`, Windows Job Objects, or containers) to close raw-socket and symlink TOCTOU gaps.
 - **OPA integration:** Support external Rego policy evaluation and controlled one-shot declassification workflows.
 
