@@ -17,6 +17,7 @@ import (
 	"mcp-fence/internal/config"
 	"mcp-fence/internal/jsonrpc"
 	"mcp-fence/internal/lockfile"
+	"mcp-fence/internal/opa"
 	"mcp-fence/internal/policy"
 )
 
@@ -62,6 +63,8 @@ type Options struct {
 	// Stderr receives operational errors such as audit write failures.
 	// Defaults to os.Stderr.
 	Stderr io.Writer
+	// OPA overrides the checker built from Config.Policy.OPA (used by tests).
+	OPA opa.Checker
 }
 
 // maxTrackedRequests bounds the set of client request IDs that can still be
@@ -87,6 +90,7 @@ type Broker struct {
 	lock          *lockfile.Lock
 	factory       ChildFactory
 	policy        *policy.Engine
+	opa           opa.Checker // nil unless policy.opa is configured
 	session       *policy.Session
 	audit         *audit.Logger
 	counters      *audit.Counters
@@ -164,7 +168,21 @@ func New(opts Options) (*Broker, error) {
 		stderr = os.Stderr
 	}
 
+	opaChecker := opts.OPA
+	if opaChecker == nil && opts.Config.Policy.OPA != nil {
+		var err error
+		if opaChecker, err = opa.New(*opts.Config.Policy.OPA); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
+	}
+	if opaChecker != nil {
+		if d := opaChecker.Digest(); d != "" {
+			fmt.Fprintf(stderr, "mcp-fence: opa policy digest %s\n", d)
+		}
+	}
+
 	return &Broker{
+		opa:           opaChecker,
 		stderr:        stderr,
 		tracked:       make(map[string]*reqState),
 		cfg:           opts.Config,
@@ -963,6 +981,21 @@ func (b *Broker) handleToolsCall(ctx context.Context, writer *jsonrpc.Writer, ms
 			return
 		}
 
+		if b.opa != nil {
+			if od := b.checkOPA(ctx, pcall, pend); !od.Allow {
+				b.rejectToolCall(writer, msg.ID, CodePolicyDenied, audit.Event{
+					RPCID:    rpcID,
+					Server:   cc.srv.Name,
+					Tool:     toolName,
+					Method:   msg.Method,
+					Decision: "blocked",
+					Rule:     od.Rule,
+					Reason:   od.Reason,
+				}, arguments, fmt.Sprintf("policy denied (%s): %s", od.Rule, od.Reason))
+				return // the deferred pend.Rollback discards the reserved taint
+			}
+		}
+
 		if fwdRaw == nil {
 			fwdParams := make(map[string]json.RawMessage, len(rawParams))
 			for k, v := range rawParams {
@@ -1254,4 +1287,30 @@ func formatRPCID(id json.RawMessage) string {
 		return s
 	}
 	return string(bytes.TrimSpace(id))
+}
+
+// checkOPA asks the optional OPA hook about a call the built-in policy allowed. The
+// input carries the effective role and a session summary, never secret values.
+func (b *Broker) checkOPA(ctx context.Context, c policy.Call, pend *policy.Pending) opa.Decision {
+	role := string(c.Role)
+	if o, ok := b.cfg.Policy.ToolOverrides[c.Server+"__"+c.Tool]; ok {
+		role = o.Role
+	}
+	origins, watched := b.session.Info(pend)
+	args := c.Args
+	if len(args) == 0 {
+		args = json.RawMessage("null")
+	}
+	ann := c.Annotations
+	if len(ann) == 0 {
+		ann = json.RawMessage("null")
+	}
+	return b.opa.Check(ctx, opa.Input{
+		Server:      c.Server,
+		Tool:        c.Tool,
+		Role:        role,
+		Arguments:   args,
+		Annotations: ann,
+		Session:     opa.Session{TaintedOrigins: origins, SecretsWatched: watched},
+	})
 }
