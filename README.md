@@ -105,6 +105,14 @@ Sample `servers.json` (from [examples/servers.example.json](examples/servers.exa
 
 For runnable offline walkthroughs of the rug-pull and cross-server exfiltration defenses using the built-in fake servers, see [docs/DEMO.md](docs/DEMO.md).
 
+## Install as a Claude Code plugin
+
+```
+/plugin install mcp-fence --marketplace Mysthy/mcp-fence
+```
+
+The plugin ships the `mcp-fence-setup` skill, which walks through installing the binary, writing `servers.json`, pinning and registering `mcp-fence serve` as your MCP server. See [docs/PLUGIN.md](docs/PLUGIN.md).
+
 ## Example Audit Log Line
 
 Each line in `--audit audit.jsonl` is one JSON object (`internal/audit.Event`). Raw tool arguments and secrets are never logged—only `args_sha`, the first 16 lowercase hex characters of `SHA-256(arguments)` (sample timestamp and fingerprint below):
