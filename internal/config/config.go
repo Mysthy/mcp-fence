@@ -45,6 +45,22 @@ type Server struct {
 	// NoDepsLock explicitly opts out of dependency pinning. Without it,
 	// deps_lock is required so a server cannot swap its dependencies silently.
 	NoDepsLock bool `json:"no_deps_lock"`
+	// Sandbox optionally confines the stdio child with OS primitives.
+	Sandbox *Sandbox `json:"sandbox,omitempty"`
+}
+
+// Sandbox is the per-server OS sandbox configuration. Relative read_paths and
+// write_paths resolve against the config directory (ResolvePaths).
+type Sandbox struct {
+	Enabled    bool     `json:"enabled"`
+	Network    bool     `json:"network"`
+	ReadPaths  []string `json:"read_paths"`
+	WritePaths []string `json:"write_paths"`
+	// BestEffort lets the server start (with a warning) when the platform
+	// cannot provide the requested confinement. Default false: refuse to start.
+	BestEffort bool `json:"best_effort"`
+	// MaxProcesses is the Windows Job Object active-process limit (0 = 16).
+	MaxProcesses int `json:"max_processes"`
 }
 
 type Policy struct {
@@ -131,6 +147,14 @@ func (c *Config) ResolvePaths(baseDir string) {
 	for i := range c.Servers {
 		c.Servers[i].Entrypoint = join(c.Servers[i].Entrypoint)
 		c.Servers[i].DepsLock = join(c.Servers[i].DepsLock)
+		if sb := c.Servers[i].Sandbox; sb != nil {
+			for j, p := range sb.ReadPaths {
+				sb.ReadPaths[j] = join(p)
+			}
+			for j, p := range sb.WritePaths {
+				sb.WritePaths[j] = join(p)
+			}
+		}
 	}
 	for i, p := range c.Policy.FSRoots {
 		c.Policy.FSRoots[i] = join(p)
@@ -182,6 +206,9 @@ func (c *Config) Validate() error {
 		if s.DepsLock != "" && s.NoDepsLock {
 			return fmt.Errorf("%w: server %q sets both deps_lock and no_deps_lock", ErrInvalidConfig, s.Name)
 		}
+		if err := validateSandbox(s.Name, s.Sandbox); err != nil {
+			return err
+		}
 	}
 	for i, root := range c.Policy.FSRoots {
 		if !validPathEntry(root) {
@@ -231,6 +258,30 @@ func (c *Config) Validate() error {
 		}
 		if len(av.Key) > maxAllowValueLen || hasControl(av.Key) {
 			return fmt.Errorf("%w: policy allow_values[%d] key is invalid", ErrInvalidConfig, i)
+		}
+	}
+	return nil
+}
+
+func validateSandbox(server string, sb *Sandbox) error {
+	if sb == nil {
+		return nil
+	}
+	if sb.MaxProcesses < 0 || sb.MaxProcesses > 4096 {
+		return fmt.Errorf("%w: server %q sandbox.max_processes must be between 0 and 4096", ErrInvalidConfig, server)
+	}
+	if !sb.Enabled && (sb.Network || sb.BestEffort || sb.MaxProcesses != 0 || len(sb.ReadPaths) > 0 || len(sb.WritePaths) > 0) {
+		// Fail closed: options on a disabled sandbox would silently do nothing.
+		return fmt.Errorf("%w: server %q sets sandbox options but sandbox.enabled is false", ErrInvalidConfig, server)
+	}
+	for i, p := range sb.ReadPaths {
+		if !validPathEntry(p) {
+			return fmt.Errorf("%w: server %q sandbox.read_paths[%d] is invalid", ErrInvalidConfig, server, i)
+		}
+	}
+	for i, p := range sb.WritePaths {
+		if !validPathEntry(p) {
+			return fmt.Errorf("%w: server %q sandbox.write_paths[%d] is invalid", ErrInvalidConfig, server, i)
 		}
 	}
 	return nil
@@ -353,6 +404,7 @@ const (
 	schemaToolOverride
 	schemaAllowValues
 	schemaAllowValue
+	schemaSandbox
 )
 
 func checkJSON(data []byte) error {
@@ -445,6 +497,8 @@ func nextObjectFieldSchema(schema jsonSchema, key string) (jsonSchema, bool) {
 		switch key {
 		case "name", "command", "args", "env_allow", "role", "entrypoint", "deps_lock", "no_deps_lock":
 			return schemaAny, true
+		case "sandbox":
+			return schemaSandbox, true
 		default:
 			return schemaAny, false
 		}
@@ -469,6 +523,12 @@ func nextObjectFieldSchema(schema jsonSchema, key string) (jsonSchema, bool) {
 	case schemaAllowValue:
 		switch key {
 		case "tool", "key", "value":
+			return schemaAny, true
+		}
+		return schemaAny, false
+	case schemaSandbox:
+		switch key {
+		case "enabled", "network", "read_paths", "write_paths", "best_effort", "max_processes":
 			return schemaAny, true
 		}
 		return schemaAny, false

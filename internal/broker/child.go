@@ -17,6 +17,7 @@ import (
 
 	"mcp-fence/internal/config"
 	"mcp-fence/internal/jsonrpc"
+	"mcp-fence/internal/sandbox"
 )
 
 const (
@@ -59,7 +60,32 @@ func (f *ExecChildFactory) Spawn(ctx context.Context, srv config.Server, env []s
 		return nil, fmt.Errorf("%w: %s: stdout pipe: %w", ErrChildSpawn, srv.Name, err)
 	}
 
-	cmd := exec.Command(srv.Command, srv.Args...)
+	cmdPath, cmdArgs := srv.Command, srv.Args
+	var sbx *sandbox.Prepared
+	if sb := srv.Sandbox; sb != nil && sb.Enabled {
+		var extra []string
+		if srv.Entrypoint != "" {
+			extra = append(extra, srv.Entrypoint)
+		}
+		sbx, err = sandbox.Prepare(sandbox.Spec{
+			Enabled: true, Network: sb.Network, ReadPaths: sb.ReadPaths, WritePaths: sb.WritePaths,
+			BestEffort: sb.BestEffort, MaxProcesses: sb.MaxProcesses,
+		}, srv.Command, srv.Args, env, extra)
+		if err != nil {
+			_ = inR.Close()
+			_ = inW.Close()
+			_ = outR.Close()
+			_ = outW.Close()
+			return nil, fmt.Errorf("%w: %s: %w", ErrChildSpawn, srv.Name, err)
+		}
+		cmdPath, cmdArgs = sbx.Path, sbx.Args
+		for _, w := range sbx.Warnings {
+			fmt.Fprintf(f.warnWriter(), "mcp-fence: warning: server %q: %s\n", srv.Name, w)
+		}
+	}
+
+	cmd := exec.Command(cmdPath, cmdArgs...)
+	sbx.Configure(cmd)
 	if env == nil {
 		// Never fall back to inheriting the parent's unfiltered environment.
 		cmd.Env = []string{}
@@ -75,11 +101,22 @@ func (f *ExecChildFactory) Spawn(ctx context.Context, srv config.Server, env []s
 	}
 
 	if err := cmd.Start(); err != nil {
+		sbx.Release()
 		_ = inR.Close()
 		_ = inW.Close()
 		_ = outR.Close()
 		_ = outW.Close()
 		return nil, fmt.Errorf("%w: %s: %w", ErrChildSpawn, srv.Name, err)
+	}
+	if err := sbx.Started(cmd); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		sbx.Release()
+		_ = inR.Close()
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		return nil, fmt.Errorf("%w: %s: sandbox: %w", ErrChildSpawn, srv.Name, err)
 	}
 	// Parent closes the ends owned by the child process.
 	_ = inR.Close()
@@ -90,6 +127,7 @@ func (f *ExecChildFactory) Spawn(ctx context.Context, srv config.Server, env []s
 		inW:    inW,
 		outR:   outR,
 		exited: make(chan struct{}),
+		sbx:    sbx,
 	}
 	go func() {
 		c.waitErr = cmd.Wait()
@@ -104,8 +142,17 @@ type execChild struct {
 	outR      *os.File
 	exited    chan struct{}
 	waitErr   error
+	sbx       *sandbox.Prepared // nil when unsandboxed
 	closeOnce sync.Once
 	closeErr  error
+}
+
+// warnWriter is where sandbox warnings go (never discarded, unlike child stderr).
+func (f *ExecChildFactory) warnWriter() io.Writer {
+	if f != nil && f.Stderr != nil {
+		return f.Stderr
+	}
+	return os.Stderr
 }
 
 func (c *execChild) Stdin() io.WriteCloser { return c.inW }
@@ -124,6 +171,8 @@ func (c *execChild) Close() error {
 			}
 			<-c.exited
 		}
+		// Closing the Windows Job Object kills any surviving descendants.
+		c.sbx.Release()
 		_ = c.outR.Close()
 		c.closeErr = c.waitErr
 	})

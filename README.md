@@ -14,10 +14,32 @@
 
 ### What `mcp-fence` does NOT stop
 
-- **Raw-socket or out-of-band malware in a child server:** `mcp-fence` mediates JSON-RPC over stdio; a malicious child binary that opens its own outbound socket, spawns subprocesses, or reads files directly outside MCP bypasses a userspace proxy.
+- **Raw-socket or out-of-band malware in a child server (unless sandboxed):** `mcp-fence` mediates JSON-RPC over stdio; by default a malicious child binary that opens its own outbound socket, spawns subprocesses, or reads files directly outside MCP bypasses a userspace proxy. The optional per-server [`sandbox`](#os-sandbox-optional) closes this on Linux (bubblewrap) and macOS (`sandbox-exec`); on Windows it only contains the process tree (Job Object) and cannot block sockets or restrict files, so those servers remain exposed.
 - **Paraphrased exfiltration & short secrets:** `secret_egress` matches observed strings of at least 8 bytes and deterministic encodings/chunking, not semantic paraphrases, custom ciphers, steganography, or secrets shorter than 8 bytes. Conversely, deterministic fail-closed matching can produce conservative false positives (for example, benign strings `>= 8` bytes placed under `protected_paths`, or unrelated sink calls after taint—see Scenario 8 in [docs/SCENARIOS.md](docs/SCENARIOS.md)).
 - **Cross-call secret chunking:** a secret split across fields or consecutive calls is caught only within a bounded per-session window (the last 4 KiB of normalized string data from allowed sink calls) and for secrets of at most 64 KiB; chunks sent further apart than that and individually re-encoded chunks can still evade `secret_egress`. A call with more than 64 KiB of string data is denied (`secret_egress`) while a secret is being watched. A session may watch at most 65536 normalized chunk patterns (`maxChunkPatterns`, enough for protected files of several thousand distinct tokens); a sensitive result that would exceed it is treated as unreadable, so later sink calls are denied (`secret_egress`) instead of silently losing patterns. Base64 text (standard or URL-safe, padded or not) found in a sensitive result is decoded and watched, within a decode budget of 256 payloads and 4 MiB per result; beyond it the result is treated as unreadable. Path arguments containing glob characters (`*`, `?`, `[`) are denied (`path_outside_roots`) because the server would expand them after validation.
 - **Symlink TOCTOU:** Path checks run in userspace before the child process opens the target. A concurrent writer able to swap a directory component (or a non-existent parent created after `CheckCall`) for a symlink between validation and `open()` cannot be prevented purely in userspace; closing this race requires OS-level sandboxing.
+
+## OS Sandbox (optional)
+
+Each stdio server may carry a `sandbox` object. It is off unless `"enabled": true`.
+
+```json
+"sandbox": { "enabled": true, "network": false, "read_paths": ["./node_modules"], "write_paths": ["./workspace"], "best_effort": false, "max_processes": 16 }
+```
+
+Relative `read_paths`/`write_paths` resolve against the config directory. Options on a disabled sandbox, empty/control-character paths and root paths are rejected at load time.
+
+| OS | Mechanism | Network | Filesystem | Process tree |
+|----|-----------|---------|------------|--------------|
+| Linux | `bwrap --unshare-all` (`--share-net` only if `network: true`), `--die-with-parent`, read-only `/usr`, `/lib*`, `/bin`, `/etc/ssl` (and `/etc/resolv.conf`, `/etc/hosts` with network), `read_paths` read-only, `write_paths` writable, private `/tmp`, `/proc`, `/dev`, cleared environment plus the filtered env | blocked by a new network namespace | only the binds above are visible | PID namespace, dies with the broker |
+| macOS | `sandbox-exec` with a generated Seatbelt profile (`deny default`; exec of the command only; read of system paths and `read_paths`; write of `write_paths`; `network*` only if `network: true`) | blocked unless `network: true` | enforced by the profile | not limited |
+| Windows | Job Object (`KILL_ON_JOB_CLOSE`, no breakaway, active-process limit `max_processes`, default 16); the child starts suspended and is resumed only after it is inside the job | **not enforceable** | **not enforced** | descendants cannot escape and die with the broker |
+
+The server command, its pinned `entrypoint`, `read_paths` and `write_paths` are bound automatically; runtimes installed outside the system directories (for example a Node under `$HOME`) and any files the server reads must be listed in `read_paths`. `pin`/`diff` still hash the real server binary or `entrypoint`, never `bwrap`/`sandbox-exec`.
+
+Fail-closed rules: a missing or unusable `bwrap`/`sandbox-exec` (including kernels that disallow unprivileged user namespaces) refuses to start the server. On Windows, `network: false` or any `read_paths`/`write_paths` is refused because it cannot be enforced; set `"network": true` without paths to accept job-only containment. `"best_effort": true` turns each of these refusals into a warning printed to stderr (`mcp-fence: warning: server "<name>": sandbox best_effort: ...`) and starts the server with whatever confinement is available (possibly none).
+
+Limits: macOS Seatbelt is deprecated by Apple and the profile allows broad `mach-lookup`, `/usr/local` and `/opt/homebrew` reads; `max_processes` applies on Windows only; the sandbox is not a defence against kernel or sandbox-tool vulnerabilities; the Linux and macOS profiles are exercised by integration tests only where `bwrap`/`sandbox-exec` work (the macOS path is cross-compiled and unit-tested but was not executed in development).
 
 ## How It Works
 
@@ -78,7 +100,14 @@ Sample `servers.json` (from [examples/servers.example.json](examples/servers.exa
       "env_allow": [],
       "role": "sensitive_reader",
       "entrypoint": "./node_modules/@modelcontextprotocol/server-filesystem/dist/index.js",
-      "deps_lock": "./package-lock.json"
+      "deps_lock": "./package-lock.json",
+      "sandbox": {
+        "enabled": true,
+        "network": false,
+        "read_paths": ["./node_modules"],
+        "write_paths": ["./workspace"],
+        "best_effort": true
+      }
     },
     {
       "name": "fetch",
@@ -169,7 +198,7 @@ go test -fuzz=FuzzContainsSecret -fuzztime=10s ./internal/policy
 ## Roadmap
 
 - **Streamable HTTP transport:** Mediate remote/HTTP MCP servers alongside local stdio children.
-- **OS sandboxing:** Restrict child processes with OS primitives (e.g., Landlock, seccomp, `openat2`/`RESOLVE_BENEATH`, Windows Job Objects, or containers) to close raw-socket and symlink TOCTOU gaps.
+- **Deeper OS sandboxing:** bubblewrap, Seatbelt and Job Objects ship as an opt-in (see above); Landlock/seccomp, `openat2`/`RESOLVE_BENEATH`, Windows AppContainer/WFP network blocking and containers remain open to close the Windows gaps and the symlink TOCTOU race for unsandboxed servers.
 - **OPA integration:** Support external Rego policy evaluation and controlled one-shot declassification workflows.
 
 ## Documentation
