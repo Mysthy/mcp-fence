@@ -42,6 +42,12 @@ Read docs/PLAN.md (section "Итоговый план") for the product. This fi
 - `func (e *Engine) ObserveResult(s *Session, c Call, result json.RawMessage)`: untrusted_reader taints session with origin; sensitive_reader or reads of protected_paths add string values (len>=8) to the watchset.
 - Secret detection lives in `internal/policy/secrets.go` with its own tests and a fuzz test.
 
+## internal/opa (v2)
+- Optional `policy.opa` section: `{ "url" | "binary" + "policy_files" [+ "query"], "timeout_ms" }`; validated by `opa.Config.Validate` (called from `config.Validate`): `url` is `https` or loopback `http`, exactly one mode, fail closed.
+- `Checker.Check(ctx, Input) Decision`. Input: `{server, tool, role, arguments, annotations, session: {tainted_origins, secrets_watched}}`; never secret values. Result `{"allow": bool, "reason": string}` or a bare bool.
+- The broker calls it only for calls the built-in policy allowed, before `Pending.Commit`; a denial rolls the reservation back. OPA can only add denials.
+- New audit rules: `opa_denied` (policy said no; reason truncated to 256 bytes, no arguments) and `opa_error` (transport error, timeout, non-200, undefined or malformed result, CLI failure). Both are `decision: "blocked"`, error code `-32001`.
+
 ## internal/audit
 - `type Event struct { Time time.Time; RPCID string; Server, Tool, Method, Decision, Rule, Reason string; ArgsSHA string }`.
 - `type Logger` (`New(io.Writer)`), `Log(Event)` (drops caller-supplied `ArgsSHA`) and `LogWithArgs(Event, []byte)` (always hashes args via `Fingerprint`) write one JSON line; goroutine-safe.

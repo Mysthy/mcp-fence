@@ -105,6 +105,30 @@ Sample `servers.json` (from [examples/servers.example.json](examples/servers.exa
 
 For runnable offline walkthroughs of the rug-pull and cross-server exfiltration defenses using the built-in fake servers, see [docs/DEMO.md](docs/DEMO.md).
 
+## Custom Rules with OPA (optional)
+
+`policy.opa` lets an [Open Policy Agent](https://www.openpolicyagent.org/) policy add custom denials. It never relaxes the built-in policy: OPA runs only for calls the built-in engine already allowed, just before dispatch (before taint is committed), and a denial discards the reserved taint, so the call leaves no trace in the session. Nothing is added to `go.mod`; mcp-fence talks to OPA over its REST API or runs the `opa` binary.
+
+```json
+{ "policy": { "opa": { "url": "http://127.0.0.1:8181/v1/data/mcpfence/decision", "timeout_ms": 500 } } }
+```
+
+```json
+{ "policy": { "opa": { "binary": "opa", "policy_files": ["policy.rego"], "query": "data.mcpfence.decision", "timeout_ms": 2000 } } }
+```
+
+- REST mode: `url` must be `https`, or `http` to a loopback host (`127.0.0.0/8`, `::1`, `localhost`); no embedded credentials, no redirects, no proxy. mcp-fence POSTs `{"input": ...}`. Default `timeout_ms` 500.
+- CLI mode: runs `opa eval --format json --stdin-input -d <file>... <query>` with a minimal environment (no shell). `binary` is looked up on `PATH` (a relative path is resolved against the config directory), `policy_files` are resolved like `fs_roots`, `query` defaults to `data.mcpfence.decision` and must look like `data.pkg.rule`. Default `timeout_ms` 2000. At startup the policy files are read (a missing file stops the broker) and a combined `sha256:` digest is printed to stderr (`mcp-fence: opa policy digest ...`). The lockfile is unchanged.
+- Validation is fail-closed: unknown fields, both modes at once, a non-loopback `http` URL or a bad query are rejected at load.
+
+Input document (`input`): `server`, `tool`, `role` (effective role including `tool_overrides`), `arguments` (the raw JSON arguments, or `null`), `annotations` (tool annotations or `null`), `session.tainted_origins` (sorted server names that returned untrusted data) and `session.secrets_watched` (a boolean; secret values are never sent). Arguments are sent as-is, so a remote OPA receives them: use loopback or a server you trust.
+
+Result: `{"allow": <bool>, "reason": "<text>"}` or a bare boolean. `allow: false` is denied as `opa_denied` (reason truncated to 256 bytes and recorded in the audit log, never the arguments). Anything else (transport error, timeout, non-200, an undefined rule, a malformed or non-boolean result, a CLI failure or oversized output) is denied as `opa_error`.
+
+`examples/opa/mcpfence.rego` has three sample rules: shell-like tools containing `rm -rf`, write tools once the session is tainted, and `http://` fetches. Run it with `opa run --server examples/opa/mcpfence.rego` and the REST URL above, or in CLI mode. A build-tagged test against a real binary: `go test -tags opa ./internal/opa`.
+
+Limits: OPA adds one round trip (REST) or one process start (CLI, tens of milliseconds) per allowed call. In CLI mode the files are hashed at startup, not re-checked per call, so an on-disk edit is picked up by the next `opa eval` without a log entry. A REST OPA is trusted as much as the network path to it.
+
 ## Example Audit Log Line
 
 Each line in `--audit audit.jsonl` is one JSON object (`internal/audit.Event`). Raw tool arguments and secrets are never logged—only `args_sha`, the first 16 lowercase hex characters of `SHA-256(arguments)` (sample timestamp and fingerprint below):
@@ -162,7 +186,7 @@ go test -fuzz=FuzzContainsSecret -fuzztime=10s ./internal/policy
 
 - **Streamable HTTP transport:** Mediate remote/HTTP MCP servers alongside local stdio children.
 - **OS sandboxing:** Restrict child processes with OS primitives (e.g., Landlock, seccomp, `openat2`/`RESOLVE_BENEATH`, Windows Job Objects, or containers) to close raw-socket and symlink TOCTOU gaps.
-- **OPA integration:** Support external Rego policy evaluation and controlled one-shot declassification workflows.
+- **OPA integration:** Rego deny rules ship in v2 (see above); controlled one-shot declassification workflows are still open.
 
 ## Documentation
 

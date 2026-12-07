@@ -16,6 +16,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"mcp-fence/internal/opa"
 )
 
 const (
@@ -56,6 +58,9 @@ type Policy struct {
 	// AllowValues lists exact argument values that skip the path-glob, URL and host
 	// heuristics for one tool (never secret_egress, cross_server_taint or fs_roots).
 	AllowValues []AllowValue `json:"allow_values"`
+	// OPA optionally consults Open Policy Agent after the built-in policy allowed a call.
+	// It can only add denials.
+	OPA *opa.Config `json:"opa,omitempty"`
 }
 
 // AllowValue is one policy.allow_values entry: Tool is "<server>__<tool>", Key is an
@@ -138,6 +143,7 @@ func (c *Config) ResolvePaths(baseDir string) {
 	for i, p := range c.Policy.ProtectedPaths {
 		c.Policy.ProtectedPaths[i] = join(p)
 	}
+	c.Policy.OPA.ResolvePaths(baseDir)
 }
 
 // Validate checks server identities, executable inputs, policy targets, and configured roles.
@@ -232,6 +238,9 @@ func (c *Config) Validate() error {
 		if len(av.Key) > maxAllowValueLen || hasControl(av.Key) {
 			return fmt.Errorf("%w: policy allow_values[%d] key is invalid", ErrInvalidConfig, i)
 		}
+	}
+	if err := c.Policy.OPA.Validate(); err != nil {
+		return fmt.Errorf("%w: policy.opa: %w", ErrInvalidConfig, err)
 	}
 	return nil
 }
@@ -353,6 +362,7 @@ const (
 	schemaToolOverride
 	schemaAllowValues
 	schemaAllowValue
+	schemaOPA
 )
 
 func checkJSON(data []byte) error {
@@ -456,6 +466,8 @@ func nextObjectFieldSchema(schema jsonSchema, key string) (jsonSchema, bool) {
 			return schemaToolOverrides, true
 		case "allow_values":
 			return schemaAllowValues, true
+		case "opa":
+			return schemaOPA, true
 		default:
 			return schemaAny, false
 		}
@@ -463,6 +475,12 @@ func nextObjectFieldSchema(schema jsonSchema, key string) (jsonSchema, bool) {
 		return schemaToolOverride, true
 	case schemaToolOverride:
 		if key == "role" {
+			return schemaAny, true
+		}
+		return schemaAny, false
+	case schemaOPA:
+		switch key {
+		case "url", "binary", "policy_files", "query", "timeout_ms":
 			return schemaAny, true
 		}
 		return schemaAny, false
